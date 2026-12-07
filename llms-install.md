@@ -54,7 +54,7 @@ Add an `"env"` object next to `args` only if the user asks:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TRENDZEIST_HL` | `en-US` | Google Trends language (`pt-BR`, `es-ES`, …) |
+| `TRENDZEIST_HL` | unset | Pin the Trends/Autocomplete language (`pt-BR`, `es-ES`, …); otherwise it follows `geo` |
 | `TRENDZEIST_TZ` | `360` | Timezone offset in minutes |
 | `TRENDZEIST_MIN_INTERVAL` | `2.0` | Seconds between Google requests; raise if 429s occur |
 | `TRENDZEIST_CACHE_DIR` | OS cache dir | Persistent cache location; `off` disables |
@@ -65,15 +65,18 @@ Add an `"env"` object next to `args` only if the user asks:
 | `TRENDZEIST_MAX_MEMORY_ENTRIES` | `256` | In-memory cache entries |
 | `TRENDZEIST_MAX_SERIES_POINTS` | `60` | Max points per interest curve |
 | `TRENDZEIST_PROXIES` | — | Comma-separated proxy URLs |
+| `TRENDZEIST_HN` | `1` | Set to `0` to stop `validate_topic` sending the topic to Hacker News search |
 | `TRENDZEIST_LOG_LEVEL` | `WARNING` | Logging to stderr |
 
 ## 4. Verify
 
-Restart the client. The server exposes 14 tools (`discover_topics`, `mine_questions`,
-`aeo_opportunities`, `news_coverage`, `wiki_attention`, `trendzeist_status`,
+Restart the client. The server exposes 20 tools (`discover_topics`, `mine_questions`,
+`aeo_opportunities`, `validate_topic`, `what_changed`, `seasonality`, `compare_channels`,
+`trend_history`, `recurring_topics`, `news_coverage`, `wiki_attention`,
 `interest_over_time`, `compare_keywords`, `related_queries`, `related_topics`,
-`interest_by_region`, `suggest_keywords`, `trending_now`, `list_categories`) and three
-prompts (`blog_ideas_from_trends`, `content_brief`, `answer_brief`).
+`interest_by_region`, `suggest_keywords`, `trending_now`, `list_categories`,
+`trendzeist_status`) and four prompts (`blog_ideas_from_trends`, `content_brief`,
+`answer_brief`, `weekly_review`).
 `trendzeist_status` makes no network calls and is a good smoke test. A good first call:
 
 ```

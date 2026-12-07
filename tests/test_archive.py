@@ -374,7 +374,8 @@ def test_tools_record_only_on_cache_miss(tmp_path):
     tools.interest_over_time(hub, ["espresso"], "today 12-m", gprop="youtube")  # not archived
     assert hub.archive.snapshots("latte", "", GROUP_TREND, "today 12-m")
     assert len(hub.archive.snapshots("espresso", "", GROUP_TREND, "today 12-m")) == 1
-    assert hub.archive.status()["rows"] == rows_after_hit + 6  # two trend snapshots, 3 rows each
+    # two trend snapshots, 4 rows each (0.7.0 adds the lifecycle stage to the three labels)
+    assert hub.archive.status()["rows"] == rows_after_hit + 8
     tools.trending_now(hub, "US")
     assert hub.archive.history("espresso", "US", 1)[0]["kind"] == "trending"
     assert hub.archive.status()["rows"] >= 8

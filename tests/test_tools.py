@@ -129,7 +129,7 @@ class FakeClient:
             index=pd.Index(["Wyoming", "New Mexico"], name="geoName"),
         )
 
-    def suggestions(self, kw):
+    def suggestions(self, kw, geo=""):
         return [{"mid": "/m/1", "title": "Coffee roasting", "type": "Topic"}]
 
     def categories(self):
@@ -577,6 +577,7 @@ def test_server_registers_tools_and_prompt(monkeypatch):
         "discover_topics",
         "mine_questions",
         "aeo_opportunities",
+        "validate_topic",
         "news_coverage",
         "wiki_attention",
         "what_changed",

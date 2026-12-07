@@ -7,6 +7,7 @@ time series are downsampled, floats are rounded and lists are capped.
 from __future__ import annotations
 
 import math
+import statistics
 import re
 import unicodedata
 from collections import Counter
@@ -292,6 +293,134 @@ def _direction_now(values: list[float]) -> str:
     return _label(*_recent_quarters(values))
 
 
+# 0.7.0 (backlog E3): where a trend is in its life, as one label with one action.
+LIFECYCLE_STAGES: tuple[str, ...] = (
+    "emerging", "accelerating", "peaking", "declining", "evergreen", "dormant", "unknown",
+)
+LIFECYCLE_MIN_DAYS = 180  # two ~3-month quarters; a shorter window is not a lifecycle
+LIFECYCLE_MAX_DAYS = 550  # ~18 months; on a 5-year window a "quarter" is 15 months, not "now"
+LIFECYCLE_STILL_GROWING = 0.10  # quarter-over-quarter growth that still counts as growing
+LIFECYCLE_ACTIONS: dict[str, str] = {
+    "emerging": "Write now: new and still growing; an early explainer has little competition.",
+    "accelerating": "Write now: an established topic that is growing.",
+    "peaking": (
+        "Move fast or update: growth has stalled near its high, the window for a new page is closing."
+    ),
+    "declining": "Don't start a new page; refresh an existing one only if it still earns traffic.",
+    "evergreen": "Durable page: steady demand, no deadline.",
+    "dormant": "Skip: no search interest in recent months.",
+    "unknown": "Too little data for a stage: use timeframe 'today 12-m' (or a broader term).",
+}
+LIFECYCLE_FLATTENED_ACTION = "Query it on its own: joint normalisation flattened this series."
+LIFECYCLE_LONG_WINDOW_ACTION = (
+    "This window is too long to say what is happening now: use timeframe 'today 12-m' for a "
+    "lifecycle stage."
+)
+LIFECYCLE_SPIKE_NOTE = (
+    "direction_now compares quarter averages, which a short spike moves; the typical week "
+    "did not move that way, so the stage follows the typical week."
+)
+LIFECYCLE_CAVEAT = (
+    "The step in the week of {date} is likely a Google sampling change, so this stage may "
+    "reflect the data source rather than demand; read the curve on each side of it."
+)
+
+
+def _covered_days(index: Any) -> float | None:
+    """Days a time index spans (end - start + one step); ``None`` when it is not a
+    time index or has a single point."""
+    if not isinstance(index, pd.DatetimeIndex) or len(index) < 2:
+        return None
+    step = pd.Series(index).diff().dropna().median()
+    return float((index.max() - index.min() + step) / pd.Timedelta(days=1))
+
+
+def _median(xs: list[float]) -> float:
+    return float(statistics.median(xs)) if xs else 0.0
+
+
+def _confirmed(label: str | None, robust: str, *, recent_run: int = 0) -> str | None:
+    """A rising / falling / new label from window *means* counts only when the window
+    *medians* move the same way: a two-week spike shifts a quarter's mean by a third
+    and its median not at all.
+
+    Exception: a brand-new topic that ends in ``SPARSE_FRESH_RUN`` or more consecutive
+    non-zero weeks has a zero quarter median only because it just started; keep ``new``.
+    """
+    if label == "rising" and robust not in ("rising", "new"):
+        return "stable"
+    if label == "falling" and robust not in ("falling", "no_interest"):
+        return "stable"
+    if label == "new" and robust not in ("rising", "new") and recent_run < SPARSE_FRESH_RUN:
+        return "no_interest" if robust == "no_interest" else "stable"
+    return label
+
+
+def lifecycle(
+    vals: list[float],
+    direction: str | None,
+    direction_now: str | None,
+    covered_days: float | None,
+) -> dict[str, str]:
+    """``{"stage", "action"}`` (+ ``note``) for one series, judged on the queried window.
+
+    First match wins: unknown (under 180 days, over ~18 months, or no recent label),
+    dormant, declining, emerging (no interest in the first third, growing now),
+    accelerating, then for a flat recent slope: still growing >= 10 % a quarter ->
+    accelerating, flat at its high -> peaking, otherwise evergreen.
+
+    ``direction`` / ``direction_now`` compare window means; here they only count when
+    the window medians agree, so a short spike does not read as growth for a quarter
+    and as decline for the next. When that overrides ``direction_now``, ``note`` says
+    so. Twelve months cannot tell a new topic from a seasonal one; ``validate_topic``
+    checks five years for that.
+    """
+
+    def stage(name: str, note: str | None = None) -> dict[str, str]:
+        out = {"stage": name, "action": LIFECYCLE_ACTIONS[name]}
+        if note:
+            out["note"] = note
+        return out
+
+    if covered_days is not None and covered_days > LIFECYCLE_MAX_DAYS:
+        return {"stage": "unknown", "action": LIFECYCLE_LONG_WINDOW_ACTION}
+    if (
+        covered_days is None
+        or covered_days < LIFECYCLE_MIN_DAYS
+        or direction_now in (None, "insufficient_data")
+    ):
+        return stage("unknown")
+
+    q = max(1, len(vals) // 4)
+    third = max(1, len(vals) // 3)
+    last, prev = _median(vals[-q:]), _median(vals[-2 * q : -q])
+    recent_run = 0
+    for x in reversed(vals):
+        if x <= 0:
+            break
+        recent_run += 1
+    now = _confirmed(direction_now, _label(prev, last), recent_run=recent_run)
+    whole = _confirmed(
+        direction, _label(_median(vals[:third]), _median(vals[-third:])), recent_run=recent_run
+    )
+    note = LIFECYCLE_SPIKE_NOTE if now != direction_now else None
+
+    if now == "no_interest":
+        return stage("dormant", note)
+    if now == "falling":
+        return stage("declining", note)
+    if now in ("rising", "new"):
+        return stage("emerging" if whole == "new" else "accelerating", note)
+
+    rest = vals[: -2 * q]
+    half = len(rest) // 2
+    early = max(_median(rest[:half]), _median(rest[half:]))
+    if whole in ("rising", "new") and max(last, prev) >= early:
+        still_growing = prev > 0 and (last - prev) / prev >= LIFECYCLE_STILL_GROWING
+        return stage("accelerating" if still_growing else "peaking", note)
+    return stage("evergreen", note)
+
+
 _GROWTH_WINDOWS: dict[str, int] = {"growth_3m": 91, "growth_12m": 365}
 GROWTH_NOTE = (
     "growth_3m needs at least 6 months of data (timeframe 'today 12-m'); "
@@ -348,6 +477,19 @@ LEVEL_SHIFT_HOLD = 0.15  # every later window must stay this far on the new side
 LEVEL_SHIFT_LOOKBACK = 12  # a level held this recently is a season/spike ending, not a shift
 LEVEL_SHIFT_MIN_MEAN = 2.0  # below this the series is flattened by joint normalisation
 FLATTENED_BY_MEAN = 30.0  # ... when another series in the call is above this
+# Weeks in which Google's own sampling changed. Observed, not announced: a step there is
+# treated as an artifact even when only one keyword was queried (0.7.0, backlog L2).
+KNOWN_SOURCE_SHIFTS: tuple[dict[str, str], ...] = (
+    {
+        "date": "2026-07-12",
+        "direction": "down",
+        "note": (
+            "Unrelated keywords stepped down 30-50% in the same week and stayed there while "
+            "Search Console showed no change for the same queries. Observed by the maintainer; "
+            "not confirmed by Google."
+        ),
+    },
+)
 
 
 def _mean(values: list[float]) -> float:
@@ -448,6 +590,29 @@ def detect_level_shift(series: pd.Series) -> dict[str, Any] | None:
     return {k: v for k, v in best.items() if k != "_index"}
 
 
+def _loose_step(vals: list[float], windows: list[float], k: int, w: int) -> str | None:
+    """``"up"`` / ``"down"`` when index ``k`` (``2w <= k <= len(vals) - w``) is a step by
+    the looser test used when there is outside evidence (another series, a known date):
+    a >= 30 % week-over-week change, :func:`_step_shape_ok`, a steady prior level and
+    the next four points on the new side. The rest of the series need not hold."""
+    prev = vals[k - 1]
+    if prev <= 0 or abs(vals[k] - prev) / prev < LEVEL_SHIFT_MIN_CHANGE:
+        return None
+    shape = _step_shape_ok(vals, windows, k, w)
+    if shape is None:
+        return None
+    change, before, _after = shape
+    prior = windows[k - 2 * w]
+    if prior > 0 and abs(before - prior) / prior >= LEVEL_SHIFT_MIN_CHANGE:
+        return None
+    sign = 1.0 if change > 0 else -1.0
+    if sign * (vals[k] - prev) < 0:
+        return None
+    if any(sign * (v - before) / before < LEVEL_SHIFT_HOLD for v in vals[k : k + w]):
+        return None  # one of the next four points came back: a spike, not a step
+    return "up" if sign > 0 else "down"
+
+
 def shared_level_shifts(series_by_kw: dict[str, pd.Series]) -> list[dict[str, Any]]:
     """Weeks where two or more series step the same way: ``[{index, direction, keywords}]``.
 
@@ -467,27 +632,56 @@ def shared_level_shifts(series_by_kw: dict[str, pd.Series]) -> list[dict[str, An
     found: dict[tuple[int, str], list[str]] = {}
     for k in range(2 * w, n - w + 1):
         for kw, (vals, windows) in prepared.items():
-            prev = vals[k - 1]
-            if prev <= 0 or abs(vals[k] - prev) / prev < LEVEL_SHIFT_MIN_CHANGE:
-                continue
-            shape = _step_shape_ok(vals, windows, k, w)
-            if shape is None:
-                continue
-            change, before, _after = shape
-            prior = windows[k - 2 * w]
-            if prior > 0 and abs(before - prior) / prior >= LEVEL_SHIFT_MIN_CHANGE:
-                continue
-            sign = 1.0 if change > 0 else -1.0
-            if sign * (vals[k] - prev) < 0:
-                continue
-            if any(sign * (v - before) / before < LEVEL_SHIFT_HOLD for v in vals[k : k + w]):
-                continue  # one of the next four points came back: a spike, not a step
-            found.setdefault((k, "up" if sign > 0 else "down"), []).append(kw)
+            direction = _loose_step(vals, windows, k, w)
+            if direction is not None:
+                found.setdefault((k, direction), []).append(kw)
     return [
         {"index": k, "direction": direction, "keywords": kws}
         for (k, direction), kws in sorted(found.items())
         if len(kws) >= 2
     ]
+
+
+def _mark_known_shifts(
+    series_by_kw: dict[str, pd.Series], shifts: dict[str, list[dict[str, Any]]]
+) -> None:
+    """Label a detected step that falls on a known source shift (in place:
+    ``known_source_shift`` = the date).
+
+    Only a step the detector already found is labelled, and only when it is dated in
+    the bucket that contains the known date or the one after it (the week of, or the
+    week after; the month of, or the month after; for daily series, within 7 days on or
+    after the date) and moves in the known direction. A step before the date is real
+    demand; a dip that recovered is not a step at all.
+    """
+    for kw, series in series_by_kw.items():
+        index = series.index
+        steps = shifts.get(kw) or []
+        if not steps or not isinstance(index, pd.DatetimeIndex) or len(index) < 2:
+            continue
+        step_days = _index_step_days(index)
+        for known in KNOWN_SOURCE_SHIFTS:
+            when = pd.Timestamp(known["date"])
+            if index.tz is not None:
+                when = when.tz_localize(index.tz)
+            # The bucket holding the date: the last point at or before it.
+            pos = int(index.searchsorted(when, side="right")) - 1
+            if pos < 0 or when >= index[-1] + pd.Timedelta(days=max(step_days, 1.0)):
+                continue  # the series does not span the date
+            down = known["direction"] == "down"
+            for step in steps:
+                idx_pos = step["_index"]
+                if step_days < 7.0:
+                    step_ts = index[idx_pos]
+                    in_window = when <= step_ts <= when + pd.Timedelta(days=7)
+                else:
+                    in_window = idx_pos in (pos, pos + 1)
+                if (
+                    in_window
+                    and step.get("change_pct") is not None
+                    and (step["change_pct"] < 0) == down
+                ):
+                    step["known_source_shift"] = known["date"]
 
 
 def _shift_affects_growth(
@@ -516,7 +710,7 @@ def level_shift_warnings(
     """One warning per step week and direction. Same-direction steps at most
     ``tolerance_days`` apart group into one warning dated at the most common week;
     two or more keywords in a group means ``likely_artifact``."""
-    entries: list[tuple[Any, str, str, float]] = []  # (timestamp, date, kw, change)
+    entries: list[tuple[Any, str, str, float, str | None]] = []  # (timestamp, date, kw, change, known shift)
     for kw, steps in shifts.items():
         for s in steps:
             if s.get("change_pct") is None:
@@ -525,12 +719,12 @@ def level_shift_warnings(
                 ts = pd.Timestamp(s["date"])
             except (TypeError, ValueError):
                 ts = None
-            entries.append((ts, s["date"], kw, float(s["change_pct"])))
+            entries.append((ts, s["date"], kw, float(s["change_pct"]), s.get("known_source_shift")))
     out: list[dict[str, Any]] = []
     for direction in ("down", "up"):
         mine = [e for e in entries if (e[3] < 0) == (direction == "down")]
         mine.sort(key=lambda e: (e[0] is None, e[0] or 0, e[1]))
-        clusters: list[list[tuple[Any, str, str, float]]] = []
+        clusters: list[list[tuple[Any, str, str, float, str | None]]] = []
         for e in mine:
             last = clusters[-1][-1] if clusters else None
             close = (
@@ -545,7 +739,10 @@ def level_shift_warnings(
                 clusters.append([e])
         for cluster in clusters:
             dates = Counter(e[1] for e in cluster)
-            week = min(dates, key=lambda d: (-dates[d], d))
+            known = next((e[4] for e in cluster if e[4]), None)
+            # On a date tie, prefer the known source-shift date if present so a real
+            # drop one bucket earlier does not misdate a known-shift warning.
+            week = min(dates, key=lambda d: (-dates[d], d != known, d))
             kws = list(dict.fromkeys(e[2] for e in cluster))
             change = round(_mean([e[3] for e in cluster]), 1)
             shared = len(kws) >= 2
@@ -555,22 +752,31 @@ def level_shift_warnings(
                     f"({', '.join(kws)}) and stayed there; a shared step is usually a change in "
                     "Google's sampling, not in demand (or a season they all share)."
                 )
+                if known:
+                    head += f" It matches a known Google Trends sampling change ({known})."
+            elif known:
+                head = (
+                    f"'{kws[0]}' stepped {direction} {abs(change):g}% in the week of {week} and "
+                    f"stayed there, matching a known Google Trends sampling change ({known}): "
+                    "likely not a change in demand."
+                )
             else:
                 head = f"'{kws[0]}' stepped {direction} {abs(change):g}% in the week of {week} and stayed there."
-            out.append(
-                {
-                    "type": "level_shift",
-                    "date": week,
-                    "direction": direction,
-                    "change_pct": change,
-                    "shared_by": kws,
-                    "likely_artifact": shared,
-                    "message": head
-                    + " Direction and direction_now figures whose windows span that week may "
-                    "overstate the change; growth_3m is affected too when available. Read the "
-                    "curve on each side of it.",
-                }
-            )
+            warning: dict[str, Any] = {
+                "type": "level_shift",
+                "date": week,
+                "direction": direction,
+                "change_pct": change,
+                "shared_by": kws,
+                "likely_artifact": shared or bool(known),
+                "message": head
+                + " Direction and direction_now figures whose windows span that week may "
+                "overstate the change; growth_3m is affected too when available. Read the "
+                "curve on each side of it.",
+            }
+            if known:
+                warning["known_source_shift"] = known
+            out.append(warning)
     out.sort(key=lambda w_: (str(w_["date"]), w_["direction"]))
     return out
 
@@ -690,6 +896,7 @@ def interest_over_time(
             "direction_now": direction_now,
             **growth,
             "insight": _insight(kw, vals, direction, peak, peak_date, direction_now),
+            "lifecycle": lifecycle(vals, direction, direction_now, _covered_days(stats_series.index)),
         }
         growth_note = _growth_note(growth)
         if growth_note:
@@ -709,9 +916,21 @@ def interest_over_time(
                 shifts[kw].append(hit)
                 shifts[kw].sort(key=lambda s: s["_index"])
             hit["shared"] = True
+    _mark_known_shifts(shift_series, shifts)
     for kw, steps in shifts.items():
         if not steps:
             continue
+        # Only a likely artifact (shared or known step) inside the direction_now window
+        # qualifies the lifecycle: a topic's own take-off is also reported as a step.
+        n_points = len(shift_series[kw])
+        recent_from = n_points - 2 * max(1, n_points // 4)
+        artifacts = [
+            step
+            for step in steps
+            if (step.get("shared") or step.get("known_source_shift")) and step["_index"] >= recent_from
+        ]
+        if artifacts:
+            summary[kw]["lifecycle"]["caveat"] = LIFECYCLE_CAVEAT.format(date=artifacts[-1]["date"])
         for step in steps:
             step.pop("_index", None)
             step["growth_affected"] = _shift_affects_growth(
@@ -723,6 +942,12 @@ def interest_over_time(
                 f"{step['date']} and stayed there"
                 + ("; growth_3m spans that step and overstates the change." if step["growth_affected"] else ".")
                 + (" Other series in this call stepped the same week: likely a Google sampling change." if step["shared"] else "")
+                + (
+                    f" It matches a known Google Trends sampling change ({step['known_source_shift']}): "
+                    "likely not a change in demand."
+                    if step.get("known_source_shift")
+                    else ""
+                )
             )
         summary[kw]["level_shifts"] = steps
         summary[kw]["level_shift"] = max(steps, key=lambda s: abs(s["change_pct"] or 0))
@@ -731,6 +956,8 @@ def interest_over_time(
     means = {kw: s["mean"] for kw, s in summary.items() if s.get("available")}
     if means and max(means.values()) > FLATTENED_BY_MEAN:
         flattened = [kw for kw, m in means.items() if m < LEVEL_SHIFT_MIN_MEAN]
+        for kw in flattened:
+            summary[kw]["lifecycle"] = {"stage": "unknown", "action": LIFECYCLE_FLATTENED_ACTION}
         if flattened:
             big = max(means, key=means.get)  # type: ignore[arg-type]
             warnings.append(
@@ -749,12 +976,16 @@ def interest_over_time(
     sampled = _downsample(complete, max_points)
     points: list[dict[str, Any]] = []
     for idx, row in sampled.iterrows():
-        points.append(
-            {
-                "date": _to_native(idx) if isinstance(idx, pd.Timestamp) else str(idx),
-                "values": {str(k): _to_native(v) for k, v in row.items()},
-            }
-        )
+        entry: dict[str, Any] = {
+            "date": _to_native(idx) if isinstance(idx, pd.Timestamp) else str(idx),
+            "values": {str(k): _to_native(v) for k, v in row.items()},
+        }
+        if partial_flags is not None and idx in partial_flags.index:
+            flag = partial_flags.loc[idx]
+            is_partial = bool(flag.iloc[-1]) if isinstance(flag, pd.Series) else bool(flag)
+            if is_partial:
+                entry["is_partial"] = True
+        points.append(entry)
 
     return {
         "points": points,
@@ -1530,7 +1761,9 @@ def opportunity_score(
     elif popularity is not None:
         parts["demand"] = _component(popularity / 4, 25, f"top-query popularity {popularity:.0f}/100")
     else:
-        parts["demand"] = _component(5, 25, "rising-only item: popularity unknown")
+        parts["demand"] = _component(
+            5, 25, "rising query: Google reports its growth, not its size (popularity unknown)"
+        )
 
     base = {"rising": 15, "stable": 8, "new": 8, "falling": 0, "no_interest": 0}
     if direction_now in base:
@@ -1718,3 +1951,395 @@ def _seo_sentence(target: str, ranking: list[dict[str, Any]], unavailable: int =
     if len(ranking) == 1 and unavailable:
         parts.append(f"the only term with data ({unavailable} unavailable), not a comparison")
     return "; ".join(parts) + "."
+
+
+# ---------------------------------------------------------------------------
+# 0.7.0: validate_topic verdict (N7). Rules, not weights: every verdict can be
+# reconstructed from ``reasons`` and the evidence in the same payload.
+# ---------------------------------------------------------------------------
+
+# A series whose weeks flicker between zero and something is Google's reporting threshold,
+# not demand: stage, growth and seasonality computed on it are noise.
+SPARSE_MIN_NONZERO = 8  # weeks above zero a series needs before it can be judged ...
+SPARSE_FRESH_RUN = 3  # ... unless it ends in this many consecutive non-zero weeks (a new topic)
+SPARSE_UNMEASURABLE = 0.40  # scattered-zero share at which the curve cannot be read at all
+SPARSE_THIN = 0.10  # ... at which it can be read, but never as a confident "skip"
+# Google scales the busiest week to 100, so values that only come in steps of 8+ mean the
+# busiest week had a dozen searches or fewer: week-to-week moves are then mostly chance.
+SPARSE_COARSE_GAP = 8.0
+SPARSE_COARSE_MIN_POINTS = 12  # non-zero points needed before step size says anything
+SPARSE_COARSE_MIN_LEVELS = 4  # distinct non-zero values needed (two levels are not a scale)
+
+
+def sparsity(vals: list[float]) -> dict[str, Any]:
+    """How much of a series is reporting noise.
+
+    ``nonzero`` = points above zero; ``recent_run`` = consecutive non-zero points at
+    the end; ``scattered_zero_share`` = zeros between the first and last non-zero
+    point, not counting the single longest quiet spell (an off-season, or a topic
+    that died), as a share of the points that remain; ``coarse`` = the non-zero values
+    only come in large steps (a low-count series).
+    """
+    nonzero = sum(1 for x in vals if x > 0)
+    if not nonzero:
+        return {"nonzero": 0, "scattered_zero_share": 0.0, "recent_run": 0, "coarse": False}
+    first = next(i for i, x in enumerate(vals) if x > 0)
+    last = max(i for i, x in enumerate(vals) if x > 0)
+    runs: list[int] = []
+    run = 0
+    for x in vals[first : last + 1]:
+        if x > 0:
+            if run:
+                runs.append(run)
+            run = 0
+        else:
+            run += 1
+    longest = max(runs, default=0)
+    rest = (last + 1 - first) - longest
+    recent_run = 0
+    for x in reversed(vals):
+        if x <= 0:
+            break
+        recent_run += 1
+    levels = sorted({round(x) for x in vals if x > 0})
+    gaps = [b - a for a, b in zip(levels, levels[1:])]
+    coarse = (
+        nonzero >= SPARSE_COARSE_MIN_POINTS
+        and len(levels) >= SPARSE_COARSE_MIN_LEVELS
+        and statistics.median(gaps) >= SPARSE_COARSE_GAP
+    )
+    return {
+        "nonzero": nonzero,
+        "scattered_zero_share": round((sum(runs) - longest) / rest, 2) if rest else 0.0,
+        "recent_run": recent_run,
+        "coarse": coarse,
+    }
+
+
+def data_quality(vals: list[float]) -> str:
+    """``ok`` / ``thin`` / ``unmeasurable`` for a weekly series, from :func:`sparsity`."""
+    s = sparsity(vals)
+    enough = s["nonzero"] >= SPARSE_MIN_NONZERO or s["recent_run"] >= SPARSE_FRESH_RUN
+    if not enough or s["scattered_zero_share"] >= SPARSE_UNMEASURABLE:
+        return "unmeasurable"
+    return "thin" if s["scattered_zero_share"] >= SPARSE_THIN or s["coarse"] else "ok"
+
+
+VERDICTS: tuple[str, ...] = ("write_now", "schedule", "update_existing", "watch", "skip")
+_GO_VERDICTS = ("write_now", "schedule", "update_existing")
+_CONFIDENCE = ("low", "medium", "high")
+HN_MIN_STORIES = 3  # Hacker News stories (>= 5 points) in the window that count as discussion
+SEASONAL_YOY_DROP = -25.0  # growth_12m at or below this lowers a seasonal verdict's confidence
+_NEXT_STEP = {
+    "write_now": (
+        "Outline it with the content_brief prompt (answer_brief for a single question) and "
+        "collect FAQ questions with mine_questions."
+    ),
+    "watch": (
+        "Rerun validate_topic in a week or two; what_changed tracks it once the seed has a baseline."
+    ),
+    "skip": "Pick another candidate from discover_topics, or shortlist alternatives with compare_keywords.",
+}
+
+
+def _fresh_news(news: dict[str, Any] | None) -> bool:
+    """Covered this week and by more than a handful of articles this month."""
+    return bool(news) and int(news.get("articles_7d") or 0) >= 1 and news.get("coverage") in ("moderate", "high")
+
+
+def corroboration(evidence: dict[str, Any]) -> dict[str, list[str]]:
+    """Which signals besides web search back a topic up: ``supporting`` /
+    ``contradicting`` / ``not_available`` lists of ``youtube``, ``news``, ``wikipedia``
+    and (only when the key is present) ``hacker_news``.
+
+    Only YouTube can contradict, and only for a non-seasonal topic: video search
+    follows the same season, so an off-season fall says nothing. Silence from news,
+    Wikipedia or Hacker News is never held against a topic.
+    """
+    seasonal = (evidence.get("seasonality") or {}).get("seasonal") is True
+    supporting: list[str] = []
+    contradicting: list[str] = []
+    missing: list[str] = []
+
+    youtube = evidence.get("youtube")
+    if not youtube or not youtube.get("available"):
+        missing.append("youtube")
+    elif youtube.get("direction_now") in _RISING_NOW:
+        supporting.append("youtube")
+    elif youtube.get("direction_now") in _DOWN_NOW and not seasonal:
+        contradicting.append("youtube")
+
+    news = evidence.get("news")
+    if news is None:
+        missing.append("news")
+    elif _fresh_news(news):
+        supporting.append("news")
+
+    wiki = evidence.get("wikipedia")
+    if wiki is None:
+        missing.append("wikipedia")
+    elif wiki.get("has_article") and (wiki.get("direction_now") or wiki.get("direction")) == "rising":
+        supporting.append("wikipedia")
+
+    if "hacker_news" in evidence:
+        hn = evidence["hacker_news"]
+        if hn is None:
+            missing.append("hacker_news")
+        elif int(hn.get("stories") or 0) >= HN_MIN_STORIES:
+            supporting.append("hacker_news")
+    return {"supporting": supporting, "contradicting": contradicting, "not_available": missing}
+
+
+def _pct(value: Any) -> str:
+    return f"{float(value):+g}%"
+
+
+def _verdict_reasons(
+    stage: str,
+    caveat: str | None,
+    evidence: dict[str, Any],
+    growth_12m: float | None,
+    yoy_drop: bool,
+    thin_data: bool = False,
+    note: str | None = None,
+    stale_data: bool = False,
+) -> list[str]:
+    """One line per signal that was read, in a fixed order: web, seasonality, site,
+    YouTube, news, Wikipedia, Hacker News."""
+    reasons: list[str] = []
+    web = evidence.get("web") or {}
+    detail = [f"direction_now {web['direction_now']}"] if web.get("direction_now") else []
+    if web.get("growth_3m") is not None:
+        detail.append(f"growth_3m {_pct(web['growth_3m'])}")
+    reasons.append(f"web search: {stage}" + (f" ({', '.join(detail)})" if detail else ""))
+    if note:
+        reasons.append(f"note: {note}")
+    if caveat:
+        reasons.append(f"caveat: {caveat}")
+    if thin_data:
+        reasons.append(
+            "data quality: thin (weeks fall below Google's reporting threshold, or the values "
+            "move in large steps: few searches), so the stage and growth figures are unreliable"
+        )
+    if stale_data:
+        reasons.append(
+            "freshness: required trend data was served from an expired cache copy during a "
+            "rate-limit cooldown; rerun once the cooldown expires for current numbers"
+        )
+
+    season = evidence.get("seasonality") or {}
+    if season.get("seasonal") is True:
+        months = ", ".join(season.get("peak_months") or []) or "the same months every year"
+        if season.get("in_peak_now"):
+            when = "the peak is happening now"
+        elif season.get("publish_by") == "now":
+            when = f"next peak {season.get('next_peak')}, inside the six-week lead window"
+        else:
+            when = f"next peak {season.get('next_peak')}, publish by {season.get('publish_by')}"
+        line = f"seasonality: peaks in {months}; {when}"
+        if yoy_drop:
+            line += f"; year over year interest is down {abs(float(growth_12m or 0)):g}%"
+        reasons.append(line)
+    elif season.get("seasonal") is False:
+        reasons.append("seasonality: no reliable yearly peak in five years of data")
+    else:
+        why = season.get("reason") or "not enough history"
+        reasons.append(f"seasonality: could not be judged ({why})")
+
+    site = evidence.get("site") or {}
+    if site.get("coverage") == "covered":
+        reasons.append(f"site: you already rank for '{site.get('matched')}'")
+    elif site.get("coverage") == "partial":
+        reasons.append(
+            f"site: partly covered by '{site.get('matched')}'; consider expanding that page "
+            "instead of writing a new one"
+        )
+    elif site.get("coverage") == "gap":
+        reasons.append("site: no page covers it (gap)")
+
+    youtube = evidence.get("youtube")
+    if youtube and youtube.get("available"):
+        growth = f", growth_3m {_pct(youtube['growth_3m'])}" if youtube.get("growth_3m") is not None else ""
+        reasons.append(f"YouTube search: {youtube.get('direction_now')}{growth}")
+
+    news = evidence.get("news")
+    if news is not None:
+        reasons.append(
+            f"news: {int(news.get('articles_30d') or 0)} article(s) in 30 days, "
+            f"{int(news.get('articles_7d') or 0)} this week ({news.get('coverage')})"
+        )
+
+    wiki = evidence.get("wikipedia")
+    if wiki is not None:
+        if wiki.get("has_article"):
+            attention = wiki.get("direction_now") or wiki.get("direction")
+            reasons.append(f"Wikipedia: article '{wiki.get('title')}', attention {attention}")
+        elif wiki.get("related_article"):
+            reasons.append(f"Wikipedia: no exact-title article (closest: '{wiki['related_article']}')")
+        else:
+            reasons.append("Wikipedia: no exact-title article")
+
+    hn = evidence.get("hacker_news")
+    if hn:
+        n_stories = int(hn.get("stories") or 0)
+        word = "story" if n_stories == 1 else "stories"
+        reasons.append(f"Hacker News: {n_stories} {word} in {hn.get('window_days')} days")
+    return reasons
+
+
+def topic_verdict(
+    topic: str,
+    lifecycle: dict[str, Any],
+    evidence: dict[str, Any],
+    *,
+    growth_12m: float | None = None,
+    ambiguous: bool = False,
+    evidence_incomplete: bool = False,
+    thin_data: bool = False,
+    stale_data: bool = False,
+) -> dict[str, Any]:
+    """Go / no-go for writing about one topic, from its lifecycle stage and evidence.
+
+    Returns ``verdict`` (one of VERDICTS), ``confidence``, a one-sentence
+    ``headline``, ``reasons``, ``next_step`` and the ``corroboration`` lists.
+    First match wins: a seasonal topic follows the calendar at every stage (peak now
+    or inside the lead window -> write_now, later -> schedule; update_existing when
+    the site already ranks); then unknown -> watch; dormant -> skip (watch on fresh
+    news); covered -> update_existing; declining -> skip (watch when the fall is a
+    likely sampling artifact); emerging -> write_now only with another signal;
+    accelerating / peaking / evergreen -> write_now.
+    ``evidence`` keys: web, seasonality, youtube, news, wikipedia, hacker_news, site.
+    ``thin_data`` (see :func:`data_quality`): the series is readable but noisy, so a
+    ``skip`` becomes ``watch`` and confidence is capped at low.
+    """
+    stage = lifecycle.get("stage") or "unknown"
+    caveat = lifecycle.get("caveat")
+    season = evidence.get("seasonality") or {}
+    seasonal = season.get("seasonal") is True
+    site = evidence.get("site") or {}
+    covered = site.get("coverage") == "covered"
+    matched = site.get("matched")
+    news = evidence.get("news")
+    web = evidence.get("web") or {}
+    signals = corroboration(evidence)
+    supporting = signals["supporting"]
+    months = ", ".join(season.get("peak_months") or []) or "its season"
+    publish_by = season.get("publish_by")
+    growth = f" ({_pct(web['growth_3m'])} in 3 months)" if web.get("growth_3m") is not None else ""
+
+    if seasonal and (publish_by == "now" or season.get("in_peak_now")):
+        where = "is happening now" if season.get("in_peak_now") else "is inside the six-week lead window"
+        if covered:
+            verdict = "update_existing"
+            headline = f"Update now: you already rank for '{matched}' and the seasonal peak ({months}) {where}."
+        else:
+            verdict = "write_now"
+            headline = f"Write now: '{topic}' is seasonal and its peak ({months}) {where}."
+    elif seasonal:
+        if covered:
+            verdict = "update_existing"
+            headline = (
+                f"Update before {publish_by}: you already rank for '{matched}' and '{topic}' "
+                f"peaks in {months}."
+            )
+        else:
+            verdict = "schedule"
+            headline = (
+                f"Schedule it: '{topic}' peaks in {months}; publish by {publish_by} "
+                f"(next peak {season.get('next_peak')})."
+            )
+    elif stage == "unknown":
+        verdict = "watch"
+        headline = f"Watch: too little data to judge '{topic}' yet."
+    elif stage == "dormant":
+        if _fresh_news(news):
+            verdict = "watch"
+            headline = f"Watch: '{topic}' has no recent search interest, but news covered it this week."
+        else:
+            verdict = "skip"
+            headline = f"Skip: '{topic}' has had no search interest in recent months."
+    elif covered:
+        verdict = "update_existing"
+        tail = {
+            "declining": "demand is falling, so a light refresh at most",
+            "evergreen": "demand is steady, so keep it current (no urgency)",
+            "peaking": "demand is at its high, so refresh it now",
+        }.get(stage, "demand is growing, so refresh it now")
+        headline = f"Update what you have: you already rank for '{matched}'; {tail}."
+    elif stage == "declining":
+        if caveat:
+            verdict = "watch"
+            headline = (
+                f"Watch: '{topic}' looks like it is falling, but the drop coincides with a likely "
+                "Google sampling change."
+            )
+        else:
+            verdict = "skip"
+            headline = f"Skip: demand for '{topic}' is falling{growth}; don't start a new page."
+    elif stage == "emerging":
+        if supporting:
+            verdict = "write_now"
+            headline = (
+                f"Write now: '{topic}' is new and still growing{growth}, and "
+                f"{', '.join(s.replace('_', ' ') for s in supporting)} back it up."
+            )
+        else:
+            verdict = "watch"
+            headline = (
+                f"Watch: only Google web search shows '{topic}' growing; a breakout from a tiny "
+                "base is often noise."
+            )
+    elif stage == "peaking":
+        verdict = "write_now"
+        headline = (
+            f"Write now, quickly: '{topic}' has stopped growing near its high, so the window "
+            "for a new page is closing."
+        )
+    elif stage == "evergreen":
+        verdict = "write_now"
+        headline = f"Write it: '{topic}' has steady demand and nothing to wait for (no deadline)."
+    else:  # accelerating
+        verdict = "write_now"
+        headline = f"Write now: '{topic}' is growing{growth}."
+    if thin_data and verdict == "skip":
+        verdict = "watch"
+        headline = (
+            f"Watch: the data for '{topic}' is too thin to call it dead or falling (too few "
+            "searches for a week-to-week move to mean much)."
+        )
+    if ambiguous:
+        headline += f" Confirm which '{topic}' is meant first."
+
+    go = verdict in _GO_VERDICTS
+    if ambiguous or caveat or evidence_incomplete or thin_data or stale_data or (go and signals["contradicting"]):
+        confidence = "low"
+    elif go:
+        confidence = "high" if len(supporting) >= 2 else "medium"
+    elif verdict == "skip":
+        confidence = "medium" if supporting else "high"
+    else:
+        confidence = "medium"
+    yoy_drop = seasonal and growth_12m is not None and growth_12m <= SEASONAL_YOY_DROP
+    if yoy_drop:
+        confidence = _CONFIDENCE[max(0, _CONFIDENCE.index(confidence) - 1)]
+
+    if verdict == "schedule":
+        next_step = f"Put it on the calendar for {publish_by} and rerun validate_topic a few weeks before."
+    elif verdict == "update_existing":
+        next_step = f"Refresh the page that ranks for '{matched}'; mine_questions shows what it may be missing."
+        # Not when the peak is already here: the headline then says "update now".
+        if seasonal and publish_by not in (None, "now") and not season.get("in_peak_now"):
+            next_step += f" Do it before {publish_by}."
+    else:
+        next_step = _NEXT_STEP[verdict]
+
+    return {
+        "verdict": verdict,
+        "confidence": confidence,
+        "headline": headline,
+        "reasons": _verdict_reasons(
+            stage, caveat, evidence, growth_12m, yoy_drop, thin_data, lifecycle.get("note"), stale_data
+        ),
+        "next_step": next_step,
+        "corroboration": signals,
+    }

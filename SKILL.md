@@ -5,8 +5,8 @@ description: Use when planning blog posts or answer-engine (AEO) content with th
 
 # Content ideation and AEO with trendzeist-mcp
 
-trendzeist-mcp exposes Google Trends, Google Autocomplete, Google News and Wikipedia
-as MCP tools. No API key. Every result carries `schema_version` and `_meta`
+trendzeist-mcp exposes Google Trends, Google Autocomplete, Google News, Wikipedia
+and Hacker News as MCP tools. No API key. Every result carries `schema_version` and `_meta`
 (`requests_made`, `cache_hit`); every silent adjustment is reported as `note` or `reason`.
 
 ## Workflow
@@ -21,8 +21,8 @@ as MCP tools. No API key. Every result carries `schema_version` and `_meta`
    Electronics). A seed report with `ambiguous` names
    several Google entities (Apple the company vs the fruit): follow `clarify` and **ask
    the user which one before writing**; the data was fetched for the plain text. An
-   `ambiguity_note` means the check could not be trusted (skipped after a 429, or the
-   seed is not in the server language) — not that the seed is unambiguous.
+   `ambiguity_note` means the check was skipped (after a 429 or a failed request) — not
+   that the seed is unambiguous. The check runs in the language of `geo`.
 2. **Mine questions** — `mine_questions(seed, geo, limit=30)` on the 1-2 strongest seeds.
    Up to 16 throttled requests; cached 24 h. Questions are ranked by `score` (realness:
    `prefix_hits` > 1, a verb or comparison word, high Autocomplete position); treat the
@@ -34,8 +34,26 @@ as MCP tools. No API key. Every result carries `schema_version` and `_meta`
    `score_breakdown`), `trend`, `news` (coverage + `top_publishers`), `wikipedia`
    (`has_article`, direction) and `citability_hints` (evidence that makes the answer citable).
    Follow `brief`.
-4. **Validate** — `interest_over_time` / `compare_keywords` with `timeframe="today 12-m"`.
-   Use `summary.<kw>.insight`, `growth_3m`, `growth_12m` verbatim; never do the arithmetic yourself.
+4. **Validate** — shortlist with `compare_keywords` (`timeframe="today 12-m"`, one request
+   for up to five terms), then call `validate_topic(topic, geo, site_queries)` on the one
+   or two topics you will actually write. It returns a `verdict` (`write_now`, `schedule`
+   with a `publish_by` date, `update_existing`, `watch`, `skip`), a `confidence`, a
+   `headline` to quote, `reasons` and the `evidence`: the 12-month lifecycle stage, five
+   years of seasonality, YouTube search, news, Wikipedia, Hacker News and site coverage.
+   A seasonal topic follows the calendar whatever its 12-month curve says. `verdict: null`
+   comes with a `verdict_reason`: Google refused a trend request (retry later), or the
+   phrase is too small to measure (no data, or scattered weeks above Google's reporting
+   threshold), which is **not** a no; validate the broader head term. Never turn a null
+   verdict into a recommendation. `evidence.web.thin_data: true` means the series is
+   noisy (few searches): the verdict is then never `skip` and its confidence is `low`;
+   say so when you report it.
+   When reading a trend summary yourself (`interest_over_time`):
+   use `summary.<kw>.insight`, `growth_3m`, `growth_12m` verbatim; never do the arithmetic yourself.
+   `lifecycle.stage` sums the curve up (`emerging`, `accelerating`, `peaking`, `declining`,
+   `evergreen`, `dormant`, `unknown`) and `lifecycle.action` says what to do; a
+   `lifecycle.caveat` means a likely Google sampling change sits in the recent window, and
+   a `lifecycle.note` means a short spike moved `direction_now` but not the typical week,
+   so the stage is the one to trust.
    `direction` is the whole window; **`direction_now` is the recent slope and decides
    "write about it now"**. `direction: new` + `direction_now: falling` = a topic that
    spiked and faded; say so instead of calling it rising. A `growth_note` explains a
@@ -108,7 +126,14 @@ as MCP tools. No API key. Every result carries `schema_version` and `_meta`
   the seed or its on-topic top queries; it is usually noise from a tiny base, occasionally
   a real neighbour. Rising items with a measured growth figure are never flagged.
   `score_breakdown.demand` saying "popularity
-  unknown" is normal for rising-only items: check the curve before building on one.
+  unknown" is normal for breakout and rising items (Google reports their growth, not
+  their size): run `validate_topic` on the one you pick before building on it.
+- `lifecycle` is judged on the queried window (`unknown` under six months or over about
+  eighteen: use `today 12-m`).
+  Twelve months cannot tell a new topic from a seasonal one: just after its yearly peak
+  a seasonal topic reads `accelerating`, later `declining`. `validate_topic` settles it
+  with five years of data. `trend_history.lifecycle_now` and `what_changed`'s
+  `lifecycle_change` show the stage over time once the archive has recorded it.
 - `coverage` in `news_coverage`: none / low / moderate / high over 30 days. High = crowded;
   low with rising search interest = open field.
 - `has_article=false` in `wiki_attention` = no encyclopedic anchor exists; a well-cited
@@ -132,7 +157,9 @@ as MCP tools. No API key. Every result carries `schema_version` and `_meta`
 - Do not loop `mine_questions` over many seeds in one turn; 3 seeds is ~50 requests.
   `aeo_opportunities` is worst case 1 + 11 requests per seed (10 + the ambiguity lookup).
   `compare_channels` is 5 requests; `what_changed` is 1 + N; `seasonality` is 1;
-  `trend_history` and `recurring_topics` are 0.
+  `trend_history` and `recurring_topics` are 0. `validate_topic` is 5 Google requests
+  (plus Wikipedia and Hacker News on their own lanes): one or two topics per session,
+  never a loop over a shortlist; `compare_keywords` is the cheap shortlist step.
 
 ## Anti-patterns
 

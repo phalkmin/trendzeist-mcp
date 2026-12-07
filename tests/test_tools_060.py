@@ -147,8 +147,9 @@ _SUGGESTIONS = {
 
 
 class _Ambiguous:
-    def suggestions(self, kw):
+    def suggestions(self, kw, geo=""):
         self.calls.append(("sugg", kw))
+        self.calls.append(("sugg_geo", kw, geo))
         if kw == "boom":
             raise TrendsError("rate limited", retryable=True)
         return _SUGGESTIONS.get(kw.lower(), [{"mid": "/m/9", "title": kw.title(), "type": "Topic"}])
@@ -228,11 +229,11 @@ def test_aeo_opportunities_flags_ambiguous_seed_without_mid_rerun_advice():
 )
 def test_malformed_suggestions_are_an_enrichment_error_not_a_crash(payload):
     class Bad(FakeClient):
-        def suggestions(self, kw):
+        def suggestions(self, kw, geo=""):
             return payload
 
     class BadAeo(AeoClient):
-        def suggestions(self, kw):
+        def suggestions(self, kw, geo=""):
             return payload
 
     out = discover_topics(Bad(), ["apple"])
@@ -246,7 +247,7 @@ def test_malformed_suggestions_through_server_wrapper_is_not_a_crash():
     from trendzeist_mcp import server
 
     class Bad(FakeClient):
-        def suggestions(self, kw):
+        def suggestions(self, kw, geo=""):
             return [{"title": "Apple", "type": {"x": 1}}]
 
     with patch.object(server, "get_hub", return_value=Bad()):
@@ -503,7 +504,7 @@ _NULL_TYPE_FIRST = [
 
 
 class _NullTypeFirst:
-    def suggestions(self, kw):
+    def suggestions(self, kw, geo=""):
         return _NULL_TYPE_FIRST
 
 
@@ -527,7 +528,7 @@ def test_aeo_ambiguity_with_null_first_type_is_not_a_crash():
 
 def test_aeo_ambiguity_with_no_named_type_example_is_omitted():
     class NoTypes(AeoClient):
-        def suggestions(self, kw):
+        def suggestions(self, kw, geo=""):
             return [{"title": "X", "type": None, "mid": "/m/1"}, {"title": "X", "type": "A", "mid": None},
                     {"title": "X", "type": "B", "mid": None}]
 
@@ -537,7 +538,7 @@ def test_aeo_ambiguity_with_no_named_type_example_is_omitted():
                                    "also searches News, Wikipedia and Autocomplete with the seed text.")
 
     class Bare(AeoClient):
-        def suggestions(self, kw):
+        def suggestions(self, kw, geo=""):
             return [{"title": "X", "type": None, "mid": None}, {"title": "X", "type": "A", "mid": None},
                     {"title": "X", "type": "B", "mid": None}]
 
@@ -614,19 +615,17 @@ def test_compare_keywords_peaked_then_dead_series():
 # ---- 0.6.0 review round 3 (2026-10-23) ----------------------------------------------
 
 
-def test_ambiguity_hl_note_for_non_english_geo_when_nothing_found():
-    """H1: the suggestions endpoint answers in the server hl, so a 'not ambiguous' answer
-    for a BR seed is weak; say so. Nothing for an English geo, nothing when a match was found."""
-    c = AmbiguousClient()
-    out = discover_topics(c, ["café"], geo="BR")
-    assert out["seeds"][0]["ambiguity_note"].startswith("Entity ambiguity was checked in the server language (en-US)")
-    assert "TRENDZEIST_HL" in out["seeds"][0]["ambiguity_note"]
+def test_ambiguity_has_no_language_note_since_the_lookup_follows_geo():
+    """0.7.0 (R6): the suggestions lookup runs in the geo's language, so the 0.6.0
+    "checked in the server language" note is gone in every case."""
+    out = discover_topics(AmbiguousClient(), ["café"], geo="BR")
+    assert "ambiguity_note" not in out["seeds"][0]
     out = discover_topics(AmbiguousClient(), ["café"], geo="US")
     assert "ambiguity_note" not in out["seeds"][0]
     out = discover_topics(AmbiguousClient(), ["apple"], geo="BR")
     assert out["seeds"][0]["ambiguous"] and "ambiguity_note" not in out["seeds"][0]
     out = aeo_opportunities(AmbiguousAeoClient(), ["café"], geo="BR")
-    assert "ambiguity_note" in out["seeds"][0]
+    assert "ambiguity_note" not in out["seeds"][0]
     # A mid seed never consults suggestions and gets no note either.
     c = AmbiguousClient()
     out = discover_topics(c, ["/m/0k8z"], geo="BR")

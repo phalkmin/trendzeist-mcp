@@ -10,6 +10,7 @@ from typing import Annotated, Any, Callable
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import __version__, tools
@@ -19,6 +20,7 @@ from .client import TrendsError
 from .discovery import discover_topics as _discover_topics
 from .sources import Hub
 from .validation import ValidationError
+from .verdict import validate_topic as _validate_topic
 
 logging.basicConfig(
     level=os.environ.get("TRENDZEIST_LOG_LEVEL", "WARNING"),
@@ -30,12 +32,15 @@ server = MCPServer(
     version=__version__,
     instructions=(
         "Free, keyless content-ideation and answer-engine (AEO) data from Google Trends, "
-        "Google Autocomplete, Google News and Wikipedia. Workflow: discover_topics for "
+        "Google Autocomplete, Google News, Wikipedia and Hacker News. Workflow: discover_topics for "
         "ranked ideas (with question-shaped searches and a title angle each) -> "
         "mine_questions to expand questions -> aeo_opportunities to cluster questions by "
         "seed and angle with trend, news coverage, Wikipedia presence and citability hints "
-        "-> validate finalists with interest_over_time / compare_keywords (use the summary's "
-        "insight and growth_3m/growth_12m) -> news_coverage for who to quote or pitch and "
+        "-> shortlist finalists with compare_keywords (one request for up to five terms; use "
+        "the summary's insight, growth_3m/growth_12m and lifecycle stage) -> validate_topic "
+        "on the one or two topics you will write: a go / no-go (write_now, schedule, "
+        "update_existing, watch, skip) from the lifecycle stage, five-year seasonality, "
+        "YouTube, news, Wikipedia and site coverage -> news_coverage for who to quote or pitch and "
         "wiki_attention for the definition anchor (or the gap to fill). Timing and format: "
         "what_changed (since the last snapshot: new breakouts, cooled or dropped queries, "
         "with an action each), seasonality (peak months and a publish_by date), "
@@ -52,6 +57,12 @@ server = MCPServer(
         "misbehaves."
     ),
 )
+
+# Every tool only reads from the outside world: the disk cache and the observation archive
+# are the server's own bookkeeping. Clients may run read-only tools in parallel; the
+# hub is thread-safe and each lane still serialises its upstream requests.
+_NETWORK = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
+_LOCAL = ToolAnnotations(readOnlyHint=True, openWorldHint=False)  # archive / status only: no request
 
 _hub: Hub | None = None
 _hub_lock = threading.Lock()
@@ -90,7 +101,7 @@ def _tool(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
     return wrapper
 
 
-@server.tool()
+@server.tool(title="Interest over time", annotations=_NETWORK)
 def interest_over_time(
     keywords: list[str],
     timeframe: str = "today 12-m",
@@ -100,17 +111,23 @@ def interest_over_time(
 ) -> dict[str, Any]:
     """Search-interest time series (0-100) for 1-5 keywords, with per-keyword
     summary (mean, latest, peak, direction over the whole window, direction_now =
-    recent slope, growth_3m/growth_12m % and a plain-English insight). Use
-    direction_now to decide whether to write about a topic *now*; direction can be
-    'rising' or 'new' for a topic that peaked months ago. A sustained step in a series
+    recent slope, growth_3m/growth_12m %, a plain-English insight and lifecycle =
+    {stage, action}: emerging / accelerating / peaking / declining / evergreen /
+    dormant, or unknown outside 6-18 months of data: use 'today 12-m'). The stage
+    follows the typical week, so a short spike moves direction_now but not the stage
+    (lifecycle.note says so). Use direction_now and lifecycle to decide whether to
+    write about a topic *now*; direction can be 'rising' or 'new' for a topic that
+    peaked months ago. Twelve months cannot tell a new topic from a seasonal one:
+    validate_topic checks five years. A sustained step in a series
     is reported as summary.<kw>.level_shift and in warnings (shared by several
-    keywords = likely a Google sampling change): growth figures spanning that week
+    keywords, or on a known_source_shift date = likely a Google sampling change,
+    likely_artifact: true): growth figures spanning that week
     overstate the change. Long series are downsampled to ~60 points. gprop: '' (web),
     'news', 'youtube' (authority channels answer engines cite), 'images', 'froogle'."""
     return _tool(tools.interest_over_time)(keywords, timeframe, geo, category, gprop)
 
 
-@server.tool()
+@server.tool(title="Compare keywords", annotations=_NETWORK)
 def compare_keywords(
     keywords: list[str],
     timeframe: str = "today 12-m",
@@ -120,14 +137,14 @@ def compare_keywords(
 ) -> dict[str, Any]:
     """Compare 2-5 keywords head-to-head: relative share, leader and trend
     direction for each. Use to pick the strongest angle among alternatives. Each
-    ranking row has a role (leader / rising challenger / declining / niche / steady)
-    and a content_implication; winner is the term to target (a rising challenger
+    ranking row has a role (leader / rising challenger / declining / niche / steady),
+    a content_implication and its lifecycle stage; winner is the term to target (a rising challenger
     beats a falling or dead leader; null + winner_reason when nothing has data or
     interest) and seo_interpretation sums it up in one sentence."""
     return _tool(tools.compare_keywords)(keywords, timeframe, geo, category, gprop)
 
 
-@server.tool()
+@server.tool(title="Related queries", annotations=_NETWORK)
 def related_queries(
     keyword: Annotated[str, Field(description="Search phrase or Google Trends entity mid.")],
     timeframe: Annotated[
@@ -167,7 +184,7 @@ def related_queries(
     return _tool(tools.related_queries)(keyword, timeframe, geo, category, gprop, limit)
 
 
-@server.tool()
+@server.tool(title="Related topics", annotations=_NETWORK)
 def related_topics(
     keyword: str,
     timeframe: str = "today 3-m",
@@ -181,7 +198,7 @@ def related_topics(
     return _tool(tools.related_topics)(keyword, timeframe, geo, category, gprop, limit)
 
 
-@server.tool()
+@server.tool(title="Interest by region", annotations=_NETWORK)
 def interest_by_region(
     keywords: list[str],
     timeframe: str = "today 12-m",
@@ -199,14 +216,15 @@ def interest_by_region(
     )
 
 
-@server.tool()
-def suggest_keywords(keyword: str) -> dict[str, Any]:
+@server.tool(title="Suggest entities", annotations=_NETWORK)
+def suggest_keywords(keyword: str, geo: str = "") -> dict[str, Any]:
     """Google's entity suggestions for a keyword (title, type, mid). Use to
-    disambiguate ambiguous terms or find the canonical topic id."""
-    return _tool(tools.suggest_keywords)(keyword)
+    disambiguate ambiguous terms or find the canonical topic id. geo ('' = worldwide,
+    'BR', 'DE' ...) sets the language of the lookup and of the titles and types."""
+    return _tool(tools.suggest_keywords)(keyword, geo)
 
 
-@server.tool()
+@server.tool(title="Trending now", annotations=_NETWORK)
 def trending_now(geo: str = "US", max_articles: int = 3, topic_filter: str = "") -> dict[str, Any]:
     """Real-time trending searches (last ~24h) for a country or US state, with
     approximate traffic and linked news headlines. Good for newsjacking. topic_filter
@@ -215,14 +233,14 @@ def trending_now(geo: str = "US", max_articles: int = 3, topic_filter: str = "")
     return _tool(tools.trending_now)(geo, max_articles, topic_filter)
 
 
-@server.tool()
+@server.tool(title="List categories", annotations=_NETWORK)
 def list_categories(search: str = "", limit: int = 50) -> dict[str, Any]:
     """Browse/search Google Trends category ids (e.g. 'coffee' -> Food & Drink >
     Coffee & Tea). Pass the id as `category` to other tools to narrow results."""
     return _tool(tools.list_categories)(search, limit)
 
 
-@server.tool()
+@server.tool(title="Discover topics", annotations=_NETWORK)
 def discover_topics(
     seed_keywords: list[str],
     geo: str = "",
@@ -244,13 +262,15 @@ def discover_topics(
     ones. Partial failures are reported per seed in `errors` instead of failing the
     call. A seed report with 'ambiguous' names several Google entities (e.g. Apple
     the company vs the fruit): ask the user before writing, or re-run with the right
-    mid. First call of a session: start with 1-2 seeds to avoid a 429."""
+    mid. Rising topics have no popularity figure (Google reports growth, not size):
+    check the one you pick with validate_topic. First call of a session: start with
+    1-2 seeds to avoid a 429."""
     return _tool(_discover_topics)(
         seed_keywords, geo, timeframe, category, gprop, max_per_seed, site_queries, exclude_covered
     )
 
 
-@server.tool()
+@server.tool(title="Mine questions", annotations=_NETWORK)
 def mine_questions(seed: str, geo: str = "", limit: int = 30) -> dict[str, Any]:
     """Long-tail questions people type about a seed, from Google Autocomplete
     ('how to', 'why', 'what is', 'vs' ... expansions; localised prefixes for
@@ -260,7 +280,7 @@ def mine_questions(seed: str, geo: str = "", limit: int = 30) -> dict[str, Any]:
     return _tool(tools.mine_questions)(seed, geo, limit)
 
 
-@server.tool()
+@server.tool(title="AEO opportunities", annotations=_NETWORK)
 def aeo_opportunities(
     seeds: list[str],
     geo: str = "",
@@ -285,7 +305,43 @@ def aeo_opportunities(
     return _tool(_aeo_opportunities)(seeds, geo, timeframe, limit, site_queries, exclude_covered)
 
 
-@server.tool()
+@server.tool(title="Validate a topic", annotations=_NETWORK)
+def validate_topic(
+    topic: Annotated[
+        str,
+        Field(description="Search phrase to validate (plain text, not a Google entity mid)."),
+    ],
+    geo: Annotated[
+        str,
+        Field(description="'' = worldwide; otherwise an ISO country ('US', 'BR') or region ('US-CA')."),
+    ] = "",
+    site_queries: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                "Optional queries the site already ranks for (e.g. from Search Console or page titles). "
+                "When covered, verdict becomes update_existing instead of write_now / schedule."
+            )
+        ),
+    ] = None,
+) -> dict[str, Any]:
+    """Go / no-go for writing about ONE topic now, with the evidence behind it.
+    verdict: write_now, schedule (seasonal: publish_by date), update_existing (the site
+    already ranks for it), watch or skip, plus confidence, a one-sentence headline,
+    reasons and next_step. Evidence: the 12-month lifecycle stage, five years of
+    seasonality (a seasonal topic follows the calendar, whatever the 12-month curve
+    says), YouTube search, Google News, Wikipedia attention, Hacker News discussion and,
+    with site_queries (what the site already ranks for), the site's coverage.
+    verdict is null with a verdict_reason when Google refuses a trend request (retry)
+    or the phrase is too small to measure (no data or scattered weeks; not a no:
+    validate the broader head term). evidence.web.thin_data = a noisy, low-volume
+    series: never a skip, confidence low.
+    5 Google requests per uncached call: use it on the one or two topics you intend to
+    write and shortlist with compare_keywords. Search text only, not an entity mid."""
+    return _tool(_validate_topic)(topic, geo, site_queries)
+
+
+@server.tool(title="News coverage", annotations=_NETWORK)
 def news_coverage(topic: str, geo: str = "US", limit: int = 10) -> dict[str, Any]:
     """Who is covering a topic in Google News: recent headlines, a publisher
     frequency table (mention / pitch targets) and a recency histogram with a
@@ -293,7 +349,7 @@ def news_coverage(topic: str, geo: str = "US", limit: int = 10) -> dict[str, Any
     return _tool(tools.news_coverage)(topic, geo, limit)
 
 
-@server.tool()
+@server.tool(title="Wikipedia attention", annotations=_NETWORK)
 def wiki_attention(topic: str, lang: str = "en", days: int = 30) -> dict[str, Any]:
     """Does Wikipedia have an exact-title article for a topic, and is attention growing?
     Exact article (title, encoded URL, wordcount), daily pageviews for `days` (7-90)
@@ -303,12 +359,13 @@ def wiki_attention(topic: str, lang: str = "en", days: int = 30) -> dict[str, An
     return _tool(tools.wiki_attention)(topic, lang, days)
 
 
-@server.tool()
+@server.tool(title="What changed", annotations=_NETWORK)
 def what_changed(seeds: list[str], geo: str = "", since_days: int = 7) -> dict[str, Any]:
     """What changed for 1-5 seeds since the last snapshot at least since_days (1-90)
     old: new_breakouts and promoted (action: investigate now), new_rising (consider),
     cooled / dropped queries (review: verify with interest_over_time before retiring,
-    or refresh existing post), rank_moves and a direction_flip on direction_now.
+    or refresh existing post), rank_moves, a direction_flip on direction_now and a
+    lifecycle_change (stage then vs now; null when either snapshot has none).
     Leaving Google's relative list is not proof of falling demand. Refreshes current
     data first (1 + N requests, cached), then compares complete snapshots from the
     local observation archive, which fills up as any tool fetches fresh data. No
@@ -318,17 +375,18 @@ def what_changed(seeds: list[str], geo: str = "", since_days: int = 7) -> dict[s
     return _tool(tools.what_changed)(seeds, geo, since_days)
 
 
-@server.tool()
+@server.tool(title="Trend history", annotations=_LOCAL)
 def trend_history(keyword: str, geo: str = "", days: int = 90) -> dict[str, Any]:
     """Local archive of what the tools have seen about a keyword (as a seed or as a
     related query under other seeds) in the last `days` (1-365): first_seen /
     last_seen, breakout_episodes (separate breakout runs; >= 3 = recurring, durable
-    page) vs breakout_observations (polling count), direction_timeline per timeframe
-    and seen_under_seeds. Free: makes no network requests."""
+    page) vs breakout_observations (polling count), direction_timeline per timeframe,
+    lifecycle_now (the latest recorded stage) and seen_under_seeds. Free: makes no
+    network requests."""
     return _tool(tools.trend_history)(keyword, geo, days)
 
 
-@server.tool()
+@server.tool(title="Recurring topics", annotations=_LOCAL)
 def recurring_topics(
     geo: str = "",
     days: int = 90,
@@ -346,7 +404,7 @@ def recurring_topics(
     return _tool(tools.recurring_topics)(geo, days, min_episodes, seeds, limit)
 
 
-@server.tool()
+@server.tool(title="Seasonality", annotations=_NETWORK)
 def seasonality(keyword: str, geo: str = "") -> dict[str, Any]:
     """When demand for a keyword peaks each year (5-year weekly data): monthly_index,
     peak_months, seasonal_strength, next_peak and publish_by (6 weeks before the
@@ -355,7 +413,7 @@ def seasonality(keyword: str, geo: str = "") -> dict[str, Any]:
     return _tool(tools.seasonality)(keyword, geo)
 
 
-@server.tool()
+@server.tool(title="Compare channels", annotations=_NETWORK)
 def compare_channels(keyword: str, geo: str = "", timeframe: str = "today 12-m") -> dict[str, Any]:
     """Which Google property a topic grows on: web, youtube, news, images, shopping,
     each with direction / direction_now / growth_3m, plus fastest_channel and a
@@ -365,11 +423,12 @@ def compare_channels(keyword: str, geo: str = "", timeframe: str = "today 12-m")
     return _tool(tools.compare_channels)(keyword, geo, timeframe)
 
 
-@server.tool()
+@server.tool(title="Server status", annotations=_LOCAL)
 def trendzeist_status() -> dict[str, Any]:
     """Health of every data source (google_trends, google_autocomplete, google_news,
-    wikipedia: live / error / idle with the last error), cache usage, observation
-    archive (rows, dates, last_error) and effective settings. Free: makes no
+    wikipedia, hacker_news: live / error / idle with the last error), cache usage,
+    observation archive (rows, dates, last_error), effective settings and
+    known_source_shifts (weeks of known Google sampling changes). Free: makes no
     network requests."""
     return _tool(tools.trendzeist_status)()
 
@@ -389,9 +448,11 @@ def blog_ideas_from_trends(topic: str, audience: str = "general readers", geo: s
         "aim for a mix of angles (how-to, comparison, listicle, definition, verdict, news).\n"
         f"3. Call mine_questions on the 1-2 strongest seeds (geo='{geo}') to collect "
         "FAQ / answer-engine questions for each idea.\n"
-        "4. Validate 3-5 finalists with compare_keywords or interest_over_time "
-        "(timeframe 'today 12-m'); use the summary's insight and growth_3m/growth_12m "
-        "rather than computing numbers yourself.\n"
+        "4. Shortlist 3-5 finalists with compare_keywords (timeframe 'today 12-m', one "
+        "request); use each row's lifecycle stage and the insight and growth figures rather "
+        "than computing numbers yourself. Then call validate_topic on the one or two ideas "
+        f"you would write first (geo='{geo}', 5 Google requests each): follow its verdict, "
+        "quote its headline and take the publish timing from it.\n"
         "5. Optionally call trending_now for newsjacking, or rerun related_queries "
         "with gprop='news' / 'youtube' to see what outlets and video audiences cover.\n\n"
         "Output: for each idea give a working title, its angle, the search keyword it "
@@ -455,7 +516,10 @@ def content_brief(topic: str, audience: str = "general readers", geo: str = "") 
         "5. wiki_attention(topic=<strongest seed>): cite a confirmed article, or verify "
         "a related hit or possible gap.\n"
         "6. Validate the 2-3 headline angles with compare_keywords (timeframe 'today 12-m'); "
-        "quote the insight sentences rather than computing numbers.\n\n"
+        "quote the insight sentences rather than computing numbers. Then "
+        f"validate_topic(topic=<the headline term>, geo='{geo}') for the go / no-go and the "
+        "publish timing (a seasonal topic gets a publish_by date); if the verdict is null, "
+        "say why instead of guessing.\n\n"
         "Output:\n"
         "- 3 title options, each with its angle and the keyword it targets.\n"
         "- H2 outline (6-10 sections) built from the discovered topics, ordered breakout > "
@@ -486,7 +550,7 @@ def weekly_review(seeds: str, geo: str = "", site_queries: str = "") -> str:
         f"1. what_changed(seeds=[{seeds_repr}], geo='{geo}', since_days=7). For each seed read "
         "new_breakouts and promoted (action: investigate now), new_rising (consider), "
         "cooled / dropped (action starts with 'review:' or is 'refresh existing post'), "
-        "rank_moves and direction_flip. First run (seed has first_run: true): treat its "
+        "rank_moves, direction_flip and lifecycle_change. First run (seed has first_run: true): treat its "
         "first_seen items as the current state to investigate, say the week-over-week review "
         "starts on the rerun date in reason, and do not call anything new or dropped. If a seed "
         "has baseline_note, quote the real snapshot age instead of 'last week'. If a seed's "

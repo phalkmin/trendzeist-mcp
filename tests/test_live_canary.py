@@ -7,10 +7,12 @@ upstream changed, not that the code regressed.
 
 import pytest
 
+from trendzeist_mcp import formatters as fmt
 from trendzeist_mcp import tools
 from trendzeist_mcp.client import Settings
 from trendzeist_mcp.discovery import discover_topics
 from trendzeist_mcp.sources import Hub
+from trendzeist_mcp.verdict import validate_topic
 
 pytestmark = pytest.mark.live
 
@@ -97,8 +99,21 @@ def test_compare_channels_live(client):
     assert out["momentum"] in {"growing", "flat", "all_declining", "unknown"}
 
 
+def test_hacker_news_live(client):
+    out = client.hackernews.stories("rust")
+    assert isinstance(out["total"], int) and out["window_days"] == 90
+    assert all(set(s) == {"title", "points", "comments", "url", "date"} for s in out["stories"])
+
+
+def test_validate_topic_live(client):
+    out = validate_topic(client, "espresso machine", "US")
+    # A verdict, or an honest "no verdict" with its reason (e.g. a 429 on a trend request).
+    assert out["verdict"] in fmt.VERDICTS or (out["verdict"] is None and out["verdict_reason"]), out
+    assert set(out["evidence"]) >= {"web", "seasonality", "youtube", "news", "wikipedia"}
+
+
 def test_status_live(client):
     out = tools.trendzeist_status(client)
     assert {s["name"] for s in out["sources"]} == {
-        "google_trends", "google_autocomplete", "google_news", "wikipedia"
+        "google_trends", "google_autocomplete", "google_news", "wikipedia", "hacker_news"
     }

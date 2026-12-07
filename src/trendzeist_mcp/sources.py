@@ -1,16 +1,16 @@
 """Upstream sources composed behind one ``Hub``.
 
 Google hosts (Trends, Autocomplete, News) share one :class:`Lane` because they
-share the caller's IP budget with Google; Wikimedia gets its own lane so a Google
-cool-down never blocks Wikipedia and vice versa. Everything shares the cache,
-the per-call counters and the settings.
+share the caller's IP budget with Google; Wikimedia and Hacker News each get their
+own lane so a Google cool-down never blocks them and vice versa. Everything shares
+the cache, the per-call counters and the settings.
 """
 
 from __future__ import annotations
 
 import math
 import xml.etree.ElementTree as ET
-from datetime import date, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -38,11 +38,15 @@ _PAGEVIEWS_URL = (
     "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/"
     "{lang}.wikipedia/all-access/user/{title}/daily/{start}/{end}"
 )
+_HN_API = "https://hn.algolia.com/api/v1/search"
+HN_MIN_INTERVAL = 1.0  # Algolia allows 10,000 requests/hour per IP; one a second is polite
+HN_MIN_POINTS = 5  # below this a story is mostly an unvoted submission, not a discussion
 BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
-# Wikimedia's API policy asks for a descriptive UA with a contact URL.
-WIKIMEDIA_UA = (
+# Wikimedia's API policy asks for a descriptive UA with a contact URL; reused for Algolia HN.
+APP_UA = (
     f"trendzeist-mcp/{__version__} (https://github.com/phalkmin/trendzeist-mcp) python-requests"
 )
+WIKIMEDIA_UA = APP_UA
 
 
 class AutocompleteSource(Source):
@@ -310,6 +314,116 @@ class WikipediaSource(Source):
         return out
 
 
+class HackerNewsSource(Source):
+    """Hacker News stories through the keyless Algolia search API (roadmap A11).
+
+    A supporting signal only: discussion there backs a tech topic up, silence says
+    nothing (most niches are never discussed on Hacker News). Own lane, 24 h cache.
+    """
+
+    name = "hacker_news"
+    label = "Hacker News"
+
+    _headers = {"User-Agent": APP_UA, "Accept": "application/json"}
+
+    def stories(self, query: str, days: int = 90) -> dict[str, Any]:
+        """Stories with >= HN_MIN_POINTS points that mention ``query`` as a phrase in the
+        last ``days`` days: ``{total, window_days, stories: [{title, points, comments,
+        url, date}]}`` (up to five stories, Algolia's relevance order)."""
+        # Midnight UTC keeps the cutoff, and so the cache key, stable for the day.
+        since = datetime.combine(
+            datetime.now(timezone.utc).date() - timedelta(days=days), time.min, tzinfo=timezone.utc
+        )
+        key = _cache_key("hn_stories", q=query.lower(), days=days, since=since.date().isoformat())
+        return self._cached(
+            key,
+            self.settings.static_ttl,
+            lambda: self._fetch(query, days, int(since.timestamp())),
+            validate=self._validate_result,
+        )
+
+    @staticmethod
+    def _validate_result(result: Any) -> dict[str, Any]:
+        if not isinstance(result, dict):
+            raise TypeError("cached Hacker News result must be an object")
+        total = result.get("total")
+        if not isinstance(total, int) or isinstance(total, bool):
+            raise TypeError("Hacker News total must be an integer")
+        window = result.get("window_days")
+        if not isinstance(window, int) or isinstance(window, bool):
+            raise TypeError("Hacker News window_days must be an integer")
+        stories = result.get("stories")
+        if not isinstance(stories, list):
+            raise TypeError("Hacker News stories must be a list")
+        for story in stories:
+            if not isinstance(story, dict):
+                raise TypeError("Hacker News story must be an object")
+            if not isinstance(story.get("title"), str) or not isinstance(story.get("date"), str):
+                raise TypeError("Hacker News story title and date must be strings")
+            for field in ("points", "comments"):
+                value = story.get(field)
+                if not isinstance(value, int) or isinstance(value, bool):
+                    raise TypeError(f"Hacker News story {field} must be an integer")
+            if story.get("url") is not None and not isinstance(story["url"], str):
+                raise TypeError("Hacker News story url must be a string or null")
+        return result
+
+    def _fetch(self, query: str, days: int, cutoff: int) -> dict[str, Any]:
+        # Strip embedded quotes before wrapping as a phrase so Algolia receives one
+        # exact phrase instead of unbalanced/broken quote groups.
+        phrase = query.replace('"', " ").strip()
+        response = self._get(
+            _HN_API,
+            params={
+                # Quoted: the words must appear together and exactly. Unquoted, Algolia
+                # matches prefixes and scattered words (checked 2026-11-23: "n8n" in 90
+                # days = 212 loose hits vs 5 exact), which would fake a discussion.
+                "query": f'"{phrase}"',
+                "tags": "story",
+                "numericFilters": f"created_at_i>{cutoff},points>={HN_MIN_POINTS}",
+                "hitsPerPage": 5,
+            },
+            headers=self._headers,
+        )
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise TypeError("Hacker News response must be an object")
+        total = payload.get("nbHits")
+        if not isinstance(total, int) or isinstance(total, bool):
+            raise TypeError("Hacker News nbHits must be an integer")
+        hits = payload.get("hits")
+        if not isinstance(hits, list):
+            raise TypeError("Hacker News hits must be a list")
+        stories: list[dict[str, Any]] = []
+        for hit in hits:
+            if not isinstance(hit, dict):
+                raise TypeError("Hacker News hit must be an object")
+            title, created = hit.get("title"), hit.get("created_at")
+            if not isinstance(title, str):
+                raise TypeError("Hacker News story title must be a string")
+            if not isinstance(created, str) or len(created) < 10:
+                raise TypeError("Hacker News story created_at must be an ISO timestamp")
+            points = hit.get("points")
+            if points is not None and (not isinstance(points, int) or isinstance(points, bool)):
+                raise TypeError("Hacker News story points must be an integer or null")
+            comments = hit.get("num_comments")
+            if comments is not None and (not isinstance(comments, int) or isinstance(comments, bool)):
+                raise TypeError("Hacker News story num_comments must be an integer or null")
+            url = hit.get("url")
+            if url is not None and not isinstance(url, str):
+                raise TypeError("Hacker News story url must be a string or null")
+            stories.append(
+                {
+                    "title": title,
+                    "points": points or 0,
+                    "comments": comments or 0,
+                    "url": url,
+                    "date": created[:10],
+                }
+            )
+        return {"total": total, "window_days": days, "stories": stories}
+
+
 class Hub:
     """Every upstream source behind one object; what tools receive."""
 
@@ -328,6 +442,8 @@ class Hub:
         self.autocomplete = AutocompleteSource(self.settings, self.cache, self._google, self.stats)
         self.news = GoogleNewsSource(self.settings, self.cache, self._google, self.stats)
         self.wikipedia = WikipediaSource(self.settings, self.cache, self._wikimedia, self.stats)
+        self._hackernews = Lane(HN_MIN_INTERVAL, self.settings.jitter)
+        self.hackernews = HackerNewsSource(self.settings, self.cache, self._hackernews, self.stats)
         # Observation archive lives next to the disk cache; no cache dir = no archive.
         self.archive = Archive(
             Path(resolved) / ARCHIVE_FILENAME if resolved else None,
@@ -337,7 +453,7 @@ class Hub:
 
     @property
     def sources(self) -> tuple[Source, ...]:
-        return (self.trends, self.autocomplete, self.news, self.wikipedia)
+        return (self.trends, self.autocomplete, self.news, self.wikipedia, self.hackernews)
 
     def begin_call(self) -> None:
         """Reset request/cache counters for the tool call starting on this thread."""

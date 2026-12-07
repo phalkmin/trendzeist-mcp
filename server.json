@@ -3,7 +3,7 @@
   "name": "io.github.phalkmin/trendzeist-mcp",
   "title": "Trendzeist – Google Trends for content ideation",
   "description": "Keyless MCP for content ideation and AEO: Google Trends, News, Wikipedia and citable-answer briefs.",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "websiteUrl": "https://phalkmin.me/en/trendzeist-google-trends-mcp/",
   "repository": {
     "url": "https://github.com/phalkmin/trendzeist-mcp",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "trendzeist-mcp",
-      "version": "0.6.2",
+      "version": "0.7.0",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },
       "environmentVariables": [
@@ -64,6 +64,13 @@
           "isRequired": false,
           "format": "number",
           "default": "365"
+        },
+        {
+          "name": "TRENDZEIST_HN",
+          "description": "Set to 0 to stop validate_topic sending the topic to Hacker News search (a supporting signal only).",
+          "isRequired": false,
+          "format": "string",
+          "default": "1"
         }
       ]
     }

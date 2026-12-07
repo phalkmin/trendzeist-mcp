@@ -274,7 +274,10 @@ def discover_topics(
         "guidance": (
             "breakout = brand-new/exploding demand (time-sensitive, low competition); "
             "rising = growing interest (good near-term posts); evergreen = consistently "
-            "popular (pillar content). angle = suggested title format. questions = "
+            "popular (pillar content). Breakout and rising topics have popularity null: Google "
+            "reports a rising query's growth, not its size, so one can be rising from a very "
+            "low base; check the one you pick with validate_topic before writing. "
+            "angle = suggested title format. questions = "
             "question-shaped searches (FAQ / answer-engine candidates); expand them with "
             "mine_questions. suspect = rising queries that look like injected spam "
             "(kept out of topics and questions; do not write about them). filtered_out = "

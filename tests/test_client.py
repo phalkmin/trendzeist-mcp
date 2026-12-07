@@ -376,8 +376,10 @@ def test_hub_lanes_and_source_names():
     assert hub.autocomplete._lane is hub.trends._lane  # both Google
     assert hub.news._lane is hub.trends._lane
     assert hub.wikipedia._lane is not hub.trends._lane
+    # 0.7.0: Hacker News is a fifth source on a lane of its own.
+    assert hub.hackernews._lane not in (hub.trends._lane, hub.wikipedia._lane)
     assert [s["name"] for s in hub.statuses()] == [
-        "google_trends", "google_autocomplete", "google_news", "wikipedia"
+        "google_trends", "google_autocomplete", "google_news", "wikipedia", "hacker_news"
     ]
     assert not hasattr(hub.trends, "autocomplete")
 

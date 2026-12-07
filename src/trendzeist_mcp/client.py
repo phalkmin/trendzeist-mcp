@@ -172,6 +172,9 @@ class Settings:
     cooldown: float = 60.0
     jitter: float = 0.5
     stale_fallback: bool = True
+    # Hacker News discussion as a supporting signal in validate_topic (0.7.0);
+    # TRENDZEIST_HN=0 stops the topic being sent to hn.algolia.com.
+    hn_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -231,6 +234,7 @@ class Settings:
             jitter=number("TRENDZEIST_JITTER", 0.5),
             stale_fallback=env("TRENDZEIST_STALE_FALLBACK", "1").strip().lower()
             not in {"0", "false", "no", "off"},
+            hn_enabled=env("TRENDZEIST_HN", "1").strip().lower() not in {"0", "false", "no", "off"},
         )
 
     def hl_for(self, geo: str) -> str:
@@ -1011,31 +1015,45 @@ class TrendsClient(Source):
             validate=self._validate_related_topic_entry,
         )
 
-    def suggestions(self, keyword: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _validate_suggestions(raw: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw, list):
+            raise TypeError(f"suggestions is {type(raw).__name__}, expected list")
+        out: list[dict[str, Any]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                raise TypeError(f"suggestion entry is {type(entry).__name__}, expected object")
+            item = {k: entry.get(k) for k in ("title", "type", "mid")}
+            for k, val in item.items():
+                if val is not None and not isinstance(val, str):
+                    raise TypeError(f"suggestion {k} is {type(val).__name__}, expected string")
+            out.append(item)
+        return out
+
+    def suggestions(self, keyword: str, geo: str = "") -> list[dict[str, Any]]:
         """Entity suggestions as ``[{title, type, mid}]`` with string (or None) fields.
 
-        pytrends-modern hands back Google's ``topics`` list unchecked; shape it here
-        so a malformed answer is an "Unexpected response" ``TrendsError`` instead of
-        an ``AttributeError`` deep inside a tool (``_map_error`` covers ``TypeError``).
+        Asked and cached in the language of ``geo`` (``Settings.hl_for``; the pinned
+        ``TRENDZEIST_HL`` when set): entity titles and types come back in that language,
+        so a Portuguese seed can match a Portuguese title (0.7.0, backlog R6).
+
+        pytrends-modern hands back Google's ``topics`` list unchecked; shape and validate
+        it here (including on cache hits) so a malformed answer is an "Unexpected
+        response" ``TrendsError`` instead of an ``AttributeError`` deep inside a tool.
         """
-        key = _cache_key("sugg", kw=keyword, hl=self.settings.hl)
+        hl = self.settings.hl_for(geo)
+        key = _cache_key("sugg", kw=keyword, hl=hl)
 
         def fetch() -> list[dict[str, Any]]:
-            raw = self._req().suggestions(keyword)
-            if not isinstance(raw, list):
-                raise TypeError(f"suggestions is {type(raw).__name__}, expected list")
-            out: list[dict[str, Any]] = []
-            for entry in raw:
-                if not isinstance(entry, dict):
-                    raise TypeError(f"suggestion entry is {type(entry).__name__}, expected object")
-                item = {k: entry.get(k) for k in ("title", "type", "mid")}
-                for k, val in item.items():
-                    if val is not None and not isinstance(val, str):
-                        raise TypeError(f"suggestion {k} is {type(val).__name__}, expected string")
-                out.append(item)
-            return out
+            # ``suggestions`` reads ``hl`` from the session at call time, like ``_explore``.
+            req = self._req()
+            req.hl = hl
+            req.headers["accept-language"] = hl
+            return self._validate_suggestions(req.suggestions(keyword))
 
-        return self._cached(key, self.settings.static_ttl, fetch)
+        return self._cached(
+            key, self.settings.static_ttl, fetch, validate=self._validate_suggestions
+        )
 
     def categories(self) -> dict[str, Any]:
         key = _cache_key("cats", hl=self.settings.hl)

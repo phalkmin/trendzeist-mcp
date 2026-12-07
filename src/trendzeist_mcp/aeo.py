@@ -54,22 +54,8 @@ def _cluster_coverage(
     return "partial", matched, counts
 
 
-def _trend_block(trend: dict[str, Any]) -> dict[str, Any]:
-    """Compact per-opportunity trend summary; explains a null growth_3m."""
-    if not trend.get("available"):
-        return {"available": False}
-    block: dict[str, Any] = {
-        "direction": trend.get("direction"),
-        "direction_now": trend.get("direction_now"),
-        "growth_3m": trend.get("growth_3m"),
-        "insight": trend.get("insight"),
-    }
-    if block["growth_3m"] is None and trend.get("growth_note"):
-        block["growth_note"] = trend["growth_note"]
-    if trend.get("level_shifts"):
-        block["level_shifts"] = trend["level_shifts"]
-        block["level_shift"] = trend["level_shift"]
-    return block
+# Kept as an alias: the block is shared with validate_topic since 0.7.0.
+_trend_block = tools.trend_block
 
 
 def _brief(
@@ -174,35 +160,14 @@ def _seed_context(
     news: dict[str, Any] | None = None
     if stop_reason is None:
         try:
-            articles = hub.news.articles(seed, news_geo)
-            recency = fmt.recency_histogram(articles)
-            news = {
-                "articles_30d": recency["last_30d"],
-                "articles_7d": recency["last_7d"],
-                "coverage": fmt.coverage_level(recency),
-                "top_publishers": [p["publisher"] for p in fmt.publisher_table(articles, 3)],
-            }
+            news = tools.news_summary(hub, seed, news_geo)
         except TrendsError as exc:
             errors.append({"step": f"news:{seed}", "error": str(exc)})
             stop_reason = tools.stop_reason_after(hub.news, exc)
 
     wiki: dict[str, Any] | None = None
     try:
-        page = hub.wikipedia.search(seed, lang)
-        if page.get("found") and fmt.normalise_query(page["title"]) == fmt.normalise_query(seed):
-            summary = fmt.pageview_summary(
-                hub.wikipedia.pageviews(page["title"], lang, 30), page["title"]
-            )
-            wiki = {
-                "has_article": True,
-                "title": page["title"],
-                "direction": summary["direction"],
-                "daily_mean": summary["daily_mean"],
-            }
-        else:
-            wiki = {"has_article": False, "title": None}
-            if page.get("found"):
-                wiki["related_article"] = page["title"]
+        wiki = tools.wiki_summary(hub, seed, lang)
     except TrendsError as exc:
         errors.append({"step": f"wikipedia:{seed}", "error": str(exc)})
 

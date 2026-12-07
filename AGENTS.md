@@ -2,8 +2,8 @@
 
 ## What this is
 A Python MCP server (`mcp` SDK **2.x**, `MCPServer` API — not the 1.x `FastMCP`)
-wrapping `pytrends-modern` (Google Trends) plus keyless Google Autocomplete, Google News RSS
-and Wikimedia sources for content ideation and AEO.
+wrapping `pytrends-modern` (Google Trends) plus keyless Google Autocomplete, Google News RSS,
+Wikimedia and Hacker News (Algolia) sources for content ideation and AEO.
 
 ## Layout
 ```
@@ -14,13 +14,16 @@ src/trendzeist_mcp/
                  and composite must use for Trends data (never hub.trends.* directly).
   discovery.py   discover_topics composite (rank breakout > rising > evergreen, scored).
   aeo.py         aeo_opportunities composite (questions x trend x news x Wikipedia x site x citability).
+  verdict.py     validate_topic composite (go / no-go for one topic; rules live in formatters.topic_verdict).
   archive.py     Observation archive (sqlite3, lazy, never raises). Written on cache misses
                  via tools.fetch_recording; read by what_changed / trend_history.
   client.py      Shared plumbing: Settings, TrendsError, _TTLCache, Lane (per-host lock+interval),
                  CallStats, Source base (_get/_cached/_guarded/status) and TrendsClient (Google Trends).
-  sources.py     AutocompleteSource, GoogleNewsSource, WikipediaSource and Hub (composes all sources;
-                 hub.trends / hub.autocomplete / hub.news / hub.wikipedia).
-  formatters.py  DataFrame/list -> compact JSON; citability hints. Keep payloads small (LLM context).
+  sources.py     AutocompleteSource, GoogleNewsSource, WikipediaSource, HackerNewsSource and Hub
+                 (composes all sources; hub.trends / hub.autocomplete / hub.news / hub.wikipedia /
+                 hub.hackernews).
+  formatters.py  DataFrame/list -> compact JSON; citability hints; pure rules (lifecycle stage,
+                 topic_verdict, level shifts). Keep payloads small (LLM context).
   validation.py  Strict whitelists. Raise ValidationError with actionable text.
 tests/           Offline by default. tests/test_live_canary.py is `-m live` only.
 ```

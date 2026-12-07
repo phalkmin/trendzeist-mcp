@@ -40,10 +40,10 @@ ARCHIVE_FILENAME = "archive.sqlite3"
 TRENDING_SEED = "__trending__"
 # Snapshot groups (what was fetched) and observation kinds inside them.
 GROUP_RELATED = "related"      # kinds: top_query (status None) / rising_query (breakout|rising)
-GROUP_TREND = "trend"          # kinds: direction / direction_now (status) / growth_3m (value)
+GROUP_TREND = "trend"          # kinds: direction / direction_now / lifecycle (status) / growth_3m (value)
 GROUP_TRENDING = "trending"    # kind: trending (value = traffic estimate)
 GROUP_QUESTIONS = "questions"  # kind: question (status = angle)
-TREND_KINDS: tuple[str, ...] = ("direction", "direction_now", "growth_3m")
+TREND_KINDS: tuple[str, ...] = ("direction", "direction_now", "growth_3m", "lifecycle")
 RELATED_KINDS: tuple[str, ...] = ("rising_query", "top_query")
 _TS = "%Y-%m-%dT%H:%M:%SZ"
 _OBS_COLS = ("snapshot_id", "observed_at", "seed", "timeframe", "kind", "item", "value", "rank", "status")
@@ -265,7 +265,8 @@ class Archive:
     def record_trend(
         self, keyword: str, geo: str, timeframe: str, summary: dict[str, Any]
     ) -> str | None:
-        """direction / direction_now / growth_3m for one keyword from an IOT summary."""
+        """direction / direction_now / growth_3m (and the lifecycle stage, 0.7.0) for one
+        keyword from an IOT summary."""
         if not summary or not summary.get("available"):
             return None
         rows = [
@@ -273,6 +274,10 @@ class Archive:
             ("direction_now", "", None, None, summary.get("direction_now")),
             ("growth_3m", "", _num(summary.get("growth_3m")), None, None),
         ]
+        lifecycle = summary.get("lifecycle")
+        stage = lifecycle.get("stage") if isinstance(lifecycle, dict) else None
+        if isinstance(stage, str) and stage:
+            rows.append(("lifecycle", "", None, None, stage))
         return self._write(GROUP_TREND, keyword, geo, timeframe, rows)
 
     def record_trending(self, geo: str, trends: list[dict[str, Any]]) -> str | None:

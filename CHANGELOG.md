@@ -3,6 +3,40 @@
 Notable user-facing changes are documented here. The project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-11-23
+
+"Should I write this now?" `schema_version` stays 3; every change is additive.
+
+### Added
+- `validate_topic`: a go / no-go for one topic (`write_now`, `schedule`,
+  `update_existing`, `watch`, `skip`) with a confidence level, a one-sentence headline,
+  reasons and the evidence behind them: lifecycle stage, five years of seasonality,
+  YouTube search, Google News, Wikipedia attention, Hacker News discussion and site
+  coverage. Seasonal topics follow the calendar. A phrase too small for Google Trends
+  to measure (no data, or only scattered weeks) gets no verdict instead of a "skip",
+  and a noisy low-volume series never gets a confident one.
+- A `lifecycle` stage and action on every trend summary (`emerging`, `accelerating`,
+  `peaking`, `declining`, `evergreen`, `dormant`, `unknown`), also in `compare_keywords`
+  rows, composite trend blocks, `trend_history` (`lifecycle_now`) and `what_changed`
+  (`lifecycle_change`). The stage follows the typical week, so a short spike is not read
+  as growth; it needs six to eighteen months of data (`today 12-m`).
+- Known Google sampling-change dates: a step in the week of one, or the week after
+  (starting with 2026-07-12), is flagged as a likely artifact even when a single
+  keyword is queried.
+  `trendzeist_status` lists the dates.
+- Hacker News discussion as an optional supporting signal in `validate_topic`
+  (`TRENDZEIST_HN=0` disables it).
+- Read-only annotations and human-readable titles on every tool.
+- `suggest_keywords` accepts `geo`.
+
+### Changed
+- Entity suggestions and the ambiguity check run in the language of the requested
+  market, so non-English seeds are checked properly. The "checked in the server
+  language" note is gone.
+- `discover_topics` explains why breakout and rising topics have no popularity figure.
+- Prompts and the agent skill use `validate_topic` for the final go / no-go;
+  `compare_keywords` remains the shortlist step.
+
 ## [0.6.2] - 2026-11-18
 
 Correctness and reliability fixes. `schema_version` stays 3.

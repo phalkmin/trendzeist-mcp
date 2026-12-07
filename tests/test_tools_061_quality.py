@@ -213,7 +213,10 @@ def test_level_shifts_lists_every_step_and_keeps_the_largest_as_level_shift():
     assert s["level_shift"]["date"] == "2026-01-04"  # largest step, kept for compatibility
     assert s["growth_3m"] < 0
     assert [w["date"] for w in out["warnings"]] == ["2026-01-04", "2026-07-12"]
-    assert not any(w["likely_artifact"] for w in out["warnings"])
+    # 0.7.0: the January step is the topic's own growth; the July one falls on a known
+    # Google sampling change and is an artifact even with a single keyword.
+    assert [w["likely_artifact"] for w in out["warnings"]] == [False, True]
+    assert out["warnings"][1]["known_source_shift"] == "2026-07-12"
 
 
 def test_black_friday_five_year_series_has_no_level_shift():

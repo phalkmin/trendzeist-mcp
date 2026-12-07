@@ -2,12 +2,15 @@
 
 <!-- mcp-name: io.github.phalkmin/trendzeist-mcp -->
 
+<a href="https://glama.ai/mcp/servers/@phalkmin/trendzeist-mcp"><img width="380" height="200" src="https://glama.ai/mcp/servers/@phalkmin/trendzeist-mcp/badge" alt="trendzeist-mcp MCP server" /></a>
+
 **Turn Google Trends into your next 10 blog posts — in one call.**
 
 A free, local MCP server for content ideation and answer-engine optimization (AEO).
-It combines Google Trends, Autocomplete, Google News and Wikipedia to find ranked
-topics, real questions, content gaps and supporting sources. No API key, account or
-browser. Results stay on your machine apart from requests to those public services.
+It combines Google Trends, Autocomplete, Google News, Wikipedia and Hacker News to
+find ranked topics, real questions, content gaps and supporting sources, and to say
+whether a topic is worth writing now. No API key, account or browser. Results stay on
+your machine apart from requests to those public services.
 
 It helps decide **what to write**. Measuring your visibility inside ChatGPT, Perplexity
 or AI Overviews is out of scope.
@@ -20,6 +23,8 @@ Agent: → discover_topics(["espresso", "espresso machine"], geo="US")
        ← long-tail questions for titles, H2s and FAQs
        → compare_keywords(["how to descale espresso machine", "best coffee beans for espresso"])
        ← relative interest, recent direction and a recommended target
+       → validate_topic("best coffee beans for espresso", geo="US")
+       ← write now, schedule, update, watch or skip, with the evidence behind it
 ```
 
 ## Quick start
@@ -49,6 +54,7 @@ For Cursor, VS Code, Codex and other clients, see [`llms-install.md`](llms-insta
 | `discover_topics` | Ranked breakout, rising and evergreen topics from 1-5 seeds, with angles, questions, scores and optional site-coverage gaps |
 | `mine_questions` | Long-tail Autocomplete questions for titles, H2s, FAQs and AEO |
 | `aeo_opportunities` | Question clusters scored with trend, news, Wikipedia, site coverage and citability evidence |
+| `validate_topic` | Go / no-go for one topic: write now, schedule, update, watch or skip, with the evidence |
 | `what_changed` | New, promoted, cooled and dropped queries since a local snapshot |
 | `seasonality` | Peak months, seasonal strength and a publish-by date |
 | `compare_channels` | Momentum on web, YouTube, News, Images and Shopping, with a format hint |
@@ -56,7 +62,7 @@ For Cursor, VS Code, Codex and other clients, see [`llms-install.md`](llms-insta
 | `recurring_topics` | Topics with repeated breakout episodes in the local archive; no network requests |
 | `news_coverage` | Recent headlines, publishers and coverage recency from Google News |
 | `wiki_attention` | Exact-title Wikipedia match and pageview trend |
-| `interest_over_time` | Relative 0-100 interest curves, recent direction and 3/12-month growth |
+| `interest_over_time` | Relative 0-100 interest curves, recent direction, lifecycle stage and 3/12-month growth |
 | `compare_keywords` | Relative share and editorial recommendation for 2-5 keywords |
 | `related_queries` | Top and rising related searches, breakout flags, angles and questions |
 | `related_topics` | Best-effort Google Knowledge-Graph topics |
@@ -77,17 +83,36 @@ A ready-made agent skill is in [`SKILL.md`](SKILL.md).
   use the latter when deciding whether to publish now. Interest is relative 0-100,
   not absolute search volume. `growth_3m` needs `today 12-m`; `growth_12m` needs
   `today 5-y`.
+- `lifecycle` on every trend summary is one stage with one action: `emerging`,
+  `accelerating`, `peaking`, `declining`, `evergreen`, `dormant`, or `unknown` (it needs
+  between six and about eighteen months of data, so use `today 12-m`). The stage follows
+  the typical week: a short spike moves `direction_now` but not the stage, and a `note`
+  says so. Twelve months cannot tell a new topic from a seasonal one; `validate_topic`
+  checks five years.
+- `validate_topic` returns a `verdict` (`write_now`, `schedule`, `update_existing`,
+  `watch`, `skip`) with `confidence`, a one-sentence `headline`, `reasons` and the
+  `evidence`. A `null` verdict has a `verdict_reason`: Google refused a required
+  request, or the phrase is too small to measure (no data, or only scattered weeks
+  above Google's reporting threshold), which is not a no. `evidence.web.thin_data`
+  marks a series that can be read but is noisy: it never gets a `skip` and its
+  confidence is `low`.
 - `score` and `score_breakdown` are transparent heuristics for ranking within one
-  call, not measurements of traffic or ranking probability.
+  call, not measurements of traffic or ranking probability. Breakout and rising topics
+  have `popularity: null` because Google reports a rising query's growth, not its size;
+  check the one you pick with `validate_topic`.
 - `suspect` marks spam-like rising queries. `off_topic` marks likely unrelated ones;
   inspect `filtered_out` before discarding a possible adjacent topic.
 - `level_shifts` and `warnings` flag sustained steps that may distort growth figures.
+  A step shared by several keywords, or on a known Google sampling-change date
+  (`known_source_shift`; `trendzeist_status` lists them), is `likely_artifact`.
   A `flattened` warning means a keyword should be queried separately.
-- Pass `site_queries` to `discover_topics` or `aeo_opportunities` to mark coverage as
-  `covered`, `partial` or `gap`. `exclude_covered=true` removes fully covered items.
+- Pass `site_queries` to `discover_topics`, `aeo_opportunities` or `validate_topic` to
+  mark coverage as `covered`, `partial` or `gap`. `exclude_covered=true` removes fully
+  covered items in `discover_topics` and `aeo_opportunities`.
 - Language follows `geo` unless `TRENDZEIST_HL` is set. Localized question prefixes
   exist for Portuguese, Spanish, French, German, Italian, Polish and Dutch; other
-  languages use English prefixes and return a `language_note`.
+  languages use English prefixes and return a `language_note`. Entity suggestions and
+  the ambiguity check use the same language (`suggest_keywords` takes a `geo`).
 
 ### Local observation archive
 
@@ -111,7 +136,7 @@ Leaving a bounded related-query list is not proof of falling demand; confirm wit
 | `TRENDZEIST_JITTER` | `0.5` | Random extra spacing, as a fraction of the minimum interval |
 | `TRENDZEIST_EXPLORE_TTL` | `900` | Trends and News cache seconds |
 | `TRENDZEIST_RSS_TTL` | `300` | Trending RSS cache seconds |
-| `TRENDZEIST_STATIC_TTL` | `86400` | Categories, suggestions, Autocomplete and Wikipedia cache seconds |
+| `TRENDZEIST_STATIC_TTL` | `86400` | Categories, suggestions, Autocomplete, Wikipedia and Hacker News cache seconds |
 | `TRENDZEIST_MAX_MEMORY_ENTRIES` | `256` | Bounded in-memory cache size |
 | `TRENDZEIST_MAX_SERIES_POINTS` | `60` | Maximum returned interest-curve points |
 | `TRENDZEIST_RETRIES` | `3` | Retries for transient upstream errors |
@@ -122,6 +147,7 @@ Leaving a bounded related-query list is not proof of falling demand; confirm wit
 | `TRENDZEIST_CACHE_DIR` | OS cache dir | JSON cache location; `off` disables disk cache and archive |
 | `TRENDZEIST_ARCHIVE` | `1` | Set to `0` to disable observation history |
 | `TRENDZEIST_ARCHIVE_DAYS` | `365` | Archive retention in days |
+| `TRENDZEIST_HN` | `1` | Set to `0` to stop `validate_topic` sending the topic to Hacker News search |
 | `TRENDZEIST_LOG_LEVEL` | `WARNING` | Python logging level on stderr |
 
 ## Limits and reliability
@@ -132,8 +158,11 @@ Leaving a bounded related-query list is not proof of falling demand; confirm wit
 - `mine_questions` makes up to 16 Autocomplete requests. `aeo_opportunities` is the
   most expensive tool: up to `1 + 11 × number_of_seeds` requests, including entity
   checks and Wikipedia pageviews. `compare_channels` makes up to five requests.
+  `validate_topic` makes five Google requests, up to two to Wikipedia and one to Hacker
+  News: use it on the one or two topics you intend to write, not on a list.
 - `related_topics` often returns no data; use `related_queries` instead. Google News,
-  Autocomplete and Wikipedia results are best-effort and may be incomplete.
+  Autocomplete, Wikipedia and Hacker News results are best-effort and may be incomplete.
+  Hacker News discussion can only support a topic; its silence is never held against one.
 - An exact-title Wikipedia match is confirmed; a `related_article` is only a suggestion
   to verify, not proof of a citation opportunity or content gap.
 - `seasonality` requires at least three full calendar years of non-zero data.

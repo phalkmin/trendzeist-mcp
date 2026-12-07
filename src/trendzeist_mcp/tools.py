@@ -270,6 +270,32 @@ def _record_trend_summaries(
             hub.archive.record_trend(kw, geo, timeframe, s)
 
 
+def trend_block(trend: dict[str, Any]) -> dict[str, Any]:
+    """Compact trend summary for composites: labels, growth, insight and the lifecycle
+    stage (+ note/caveat when present); explains a null growth_3m and keeps level-shift
+    warnings."""
+    if not trend.get("available"):
+        return {"available": False}
+    life = trend.get("lifecycle") or {}
+    block: dict[str, Any] = {
+        "direction": trend.get("direction"),
+        "direction_now": trend.get("direction_now"),
+        "growth_3m": trend.get("growth_3m"),
+        "insight": trend.get("insight"),
+        "lifecycle": life.get("stage"),
+    }
+    if life.get("note"):
+        block["lifecycle_note"] = life["note"]
+    if life.get("caveat"):
+        block["lifecycle_caveat"] = life["caveat"]
+    if block["growth_3m"] is None and trend.get("growth_note"):
+        block["growth_note"] = trend["growth_note"]
+    if trend.get("level_shifts"):
+        block["level_shifts"] = trend["level_shifts"]
+        block["level_shift"] = trend["level_shift"]
+    return block
+
+
 def _common(timeframe: str, geo: str, category: int, gprop: str) -> tuple[str, str, int, str]:
     return (
         v.validate_timeframe(timeframe),
@@ -385,6 +411,7 @@ def compare_keywords(
                 "direction_now": summary[kw].get("direction_now"),
                 "latest": summary[kw].get("latest"),
                 "growth_3m": summary[kw].get("growth_3m"),
+                "lifecycle": (summary[kw].get("lifecycle") or {}).get("stage"),
             }
             for kw, mean in ranking
         ],
@@ -540,11 +567,14 @@ def interest_by_region(
     return out
 
 
-def suggest_keywords(hub: Hub, keyword: str) -> dict[str, Any]:
+def suggest_keywords(hub: Hub, keyword: str, geo: str = "") -> dict[str, Any]:
     kw = v.validate_keyword(keyword)
-    items = hub.trends.suggestions(kw)
+    g = v.validate_geo(geo)
+    items = hub.trends.suggestions(kw, g)
     return {
         "keyword": kw,
+        "geo": g or "worldwide",
+        "hl": _hl_for(hub, g),
         "suggestions": [
             {"title": s.get("title"), "type": s.get("type"), "mid": s.get("mid")} for s in items
         ],
@@ -558,16 +588,17 @@ _AMBIGUITY_MAX = 5
 _ENTITY_ID = re.compile(r"^/[mg]/\w+$")
 
 
-def entity_ambiguity(hub: Hub, seed: str) -> list[dict[str, Any]] | None:
+def entity_ambiguity(hub: Hub, seed: str, geo: str = "") -> list[dict[str, Any]] | None:
     """Entities whose title equals ``seed`` when there are >= 2 of different types.
 
     ``None`` when the seed already is an entity id (no request), ``[]`` when not
-    ambiguous. Raises ``TrendsError`` like any source call.
+    ambiguous. The lookup runs in the language of ``geo``, so titles match a seed
+    written in that market's language. Raises ``TrendsError`` like any source call.
     """
     if _ENTITY_ID.match(seed):
         return None
     key = fmt.normalise_query(seed)
-    raw = hub.trends.suggestions(seed)
+    raw = hub.trends.suggestions(seed, geo)
     if not isinstance(raw, list):
         raise TrendsError(f"Unexpected response from Google Trends suggestions: {type(raw).__name__}")
     exact: list[dict[str, Any]] = []
@@ -584,11 +615,6 @@ def entity_ambiguity(hub: Hub, seed: str) -> list[dict[str, Any]] | None:
     return exact[:_AMBIGUITY_MAX]
 
 
-AMBIGUITY_HL_NOTE = (
-    "Entity ambiguity was checked in the server language ({hl}), not this geo's language, "
-    "so a non-English seed is rarely matched. Set TRENDZEIST_HL to the seed's language to "
-    "check it properly."
-)
 AMBIGUITY_SKIPPED_NOTE = "Entity ambiguity check skipped: rate limited earlier in this call."
 
 
@@ -617,18 +643,15 @@ def flag_ambiguity(
     Autocomplete: those sources take search text, not a Google entity id, so the
     hint asks for a more specific phrase instead.
 
-    The suggestions endpoint answers in the server's ``hl`` (``TRENDZEIST_HL``), not
-    the geo's language; when those differ and nothing was found, say so (an English
-    entity title can never equal a Portuguese seed) instead of implying "not ambiguous".
+    The lookup runs in the language of ``geo`` (0.7.0), so a Portuguese seed is matched
+    against Portuguese entity titles.
     """
     try:
-        found = entity_ambiguity(hub, seed)
+        found = entity_ambiguity(hub, seed, geo)
     except TrendsError as exc:
         errors.append({"step": f"entities:{seed}", "error": str(exc)})
         return False
     if not found:
-        if found is not None and _hl_for(hub, geo) != _setting(hub, "hl", "en-US"):
-            report["ambiguity_note"] = AMBIGUITY_HL_NOTE.format(hl=_setting(hub, "hl", "en-US"))
         return False
     mid = next((e["mid"] for e in found if e["mid"]), None)
     # Google may leave ``type`` null on some entities (the rule only needs two
@@ -979,6 +1002,43 @@ def news_coverage(hub: Hub, topic: str, geo: str = "US", limit: int = 10) -> dic
     return out
 
 
+def news_summary(hub: Hub, topic: str, news_geo: str) -> dict[str, Any]:
+    """Compact Google News block for composites: counts, coverage level, top publishers.
+    One request; raises ``TrendsError`` like any source call."""
+    articles = hub.news.articles(topic, news_geo)
+    recency = fmt.recency_histogram(articles)
+    return {
+        "articles_30d": recency["last_30d"],
+        "articles_7d": recency["last_7d"],
+        "coverage": fmt.coverage_level(recency),
+        "top_publishers": [p["publisher"] for p in fmt.publisher_table(articles, 3)],
+    }
+
+
+def wiki_summary(hub: Hub, topic: str, lang: str, *, recent: bool = False) -> dict[str, Any]:
+    """Compact Wikipedia block for composites: exact-title article with its 30-day
+    pageview direction, or ``has_article: False`` (+ ``related_article`` when search
+    found a different title). ``recent=True`` adds the recent-slope ``direction_now``
+    (validate_topic); aeo_opportunities keeps its original four fields.
+    One or two requests; raises ``TrendsError``."""
+    page = hub.wikipedia.search(topic, lang)
+    if page.get("found") and fmt.normalise_query(page["title"]) == fmt.normalise_query(topic):
+        summary = fmt.pageview_summary(hub.wikipedia.pageviews(page["title"], lang, 30), page["title"])
+        block: dict[str, Any] = {
+            "has_article": True,
+            "title": page["title"],
+            "direction": summary["direction"],
+            "daily_mean": summary["daily_mean"],
+        }
+        if recent and summary.get("direction_now"):
+            block["direction_now"] = summary["direction_now"]
+        return block
+    block = {"has_article": False, "title": None}
+    if page.get("found"):
+        block["related_article"] = page["title"]
+    return block
+
+
 def wiki_attention(hub: Hub, topic: str, lang: str = "en", days: int = 30) -> dict[str, Any]:
     """Does Wikipedia cover a topic, and is attention to it growing? (roadmap A6)"""
     kw = v.validate_keyword(topic)
@@ -1074,8 +1134,18 @@ def seasonality(hub: Hub, keyword: str, geo: str = "") -> dict[str, Any]:
     return out
 
 
-def _series_from_points(points: list[dict[str, Any]], kw: str) -> pd.Series:
-    """Rebuild a dated series from formatted points (downsampled when very long)."""
+def _series_from_points(
+    points: list[dict[str, Any]], kw: str, *, include_partial: bool = False
+) -> pd.Series:
+    """Rebuild a dated series from formatted points (downsampled when very long).
+
+    By default drops incomplete ``is_partial`` rows (matching ``formatters.interest_over_time``'s
+    summary stats) when at least three complete points exist.
+    """
+    if not include_partial:
+        complete = [p for p in points if not p.get("is_partial")]
+        if len(complete) >= 3:
+            points = complete
     idx: list[pd.Timestamp] = []
     vals: list[float] = []
     for p in points:
@@ -1391,22 +1461,27 @@ def _seed_changes(
             )
     rank_moves.sort(key=lambda m: -abs(m["delta"]))
 
-    # direction flip on direction_now over the composites' window
+    # direction flip on direction_now (and lifecycle stage change) over the composites' window
     flip = None
+    stage_change = None
     t_latest, t_base = archive.latest_and_baseline(
         seed, g, GROUP_TREND, TREND_TIMEFRAME, since_days
     )
     if t_latest and t_base:
 
-        def dir_now(snap: dict[str, Any]) -> str | None:
+        def label(snap: dict[str, Any], kind: str) -> str | None:
             return next(
-                (r["status"] for r in archive.observations(snap["id"]) if r["kind"] == "direction_now"),
+                (r["status"] for r in archive.observations(snap["id"]) if r["kind"] == kind),
                 None,
             )
 
-        now_dir, base_dir = dir_now(t_latest), dir_now(t_base)
+        now_dir, base_dir = label(t_latest, "direction_now"), label(t_base, "direction_now")
         if now_dir and base_dir and now_dir != base_dir:
             flip = {"from": base_dir, "to": now_dir, "field": "direction_now"}
+        # Snapshots written before 0.7.0 have no lifecycle row: no change, never an invented one.
+        now_stage, base_stage = label(t_latest, "lifecycle"), label(t_base, "lifecycle")
+        if now_stage and base_stage and now_stage != base_stage:
+            stage_change = {"from": base_stage, "to": now_stage}
 
     report.update(
         new_breakouts=new_breakouts,
@@ -1416,6 +1491,7 @@ def _seed_changes(
         dropped=dropped,
         rank_moves=rank_moves[:10],
         direction_flip=flip,
+        lifecycle_change=stage_change,
         counts={
             "new_breakouts": len(new_breakouts),
             "promoted": len(promoted),
@@ -1624,6 +1700,15 @@ def trend_history(hub: Hub, keyword: str, geo: str = "", days: int = 90) -> dict
         for tf, days_ in timelines.items()
     }
 
+    lifecycle_now = next(
+        (
+            {"stage": entry["lifecycle"], "date": entry["date"]}
+            for entry in reversed(direction_timeline.get(TREND_TIMEFRAME, []))
+            if entry.get("lifecycle")
+        ),
+        None,
+    )
+
     seeds_seen = sorted({r["seed"] for r in as_item})
     episodes = len(_episode_starts(as_item, _snapshot_memo(archive, g, since, until)))
     breakout_obs = {
@@ -1640,6 +1725,7 @@ def trend_history(hub: Hub, keyword: str, geo: str = "", days: int = 90) -> dict
         rising_observations=len(rising_obs),
         seen_under_seeds=seeds_seen,
         direction_timeline=direction_timeline,
+        lifecycle_now=lifecycle_now,
         latest_rank=next((r["rank"] for r in reversed(as_item) if r["kind"] == "top_query"), None),
         questions_recorded=len({r["item"] for r in as_seed if r["kind"] == "question"}),
         guidance=(
@@ -1649,7 +1735,9 @@ def trend_history(hub: Hub, keyword: str, geo: str = "", days: int = 90) -> dict
             ">= 3 episodes in 90 days = a recurring topic worth a durable page. "
             "breakout_observations is only how many snapshots saw it (polling frequency, not "
             "recurrence). direction_timeline is keyed by timeframe; trust the most recent "
-            "direction_now of the 'today 12-m' series. Archive-only: nothing was fetched."
+            "direction_now of the 'today 12-m' series. lifecycle_now is the latest stage "
+            "recorded for that series (null until a 0.7+ fetch recorded one). "
+            "Archive-only: nothing was fetched."
         ),
     )
     if note:
@@ -1792,7 +1880,10 @@ def trendzeist_status(hub: Hub) -> dict[str, Any]:
             "max_memory_entries": s.max_memory_entries,
             "max_series_points": s.max_series_points,
             "proxies_configured": len(s.proxies),
+            "hacker_news": getattr(s, "hn_enabled", True),
         },
+        # Weeks in which Google's sampling changed: a step there is flagged likely_artifact.
+        "known_source_shifts": [dict(shift) for shift in fmt.KNOWN_SOURCE_SHIFTS],
         "guidance": (
             "state: live = the source's last network call succeeded; error = it failed (see "
             "last_error; a later success flips it back); idle = no network call yet in this "
